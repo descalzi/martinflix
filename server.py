@@ -819,7 +819,9 @@ def live_transfer():
             'poster': f'/api/posters/{match["kind"]}/{media}' if match and type(media) is int and media > 0 else None,
             'problem': bool(item.get('error')),
         })
-    downloads.sort(key=lambda entry: (entry['state'] != 'downloading', -entry['down'], entry['title']))
+    # Furthest along first: speeds jump around from second to second, but progress only moves one way,
+    # so several downloads running at once keep their places instead of swapping on every refresh.
+    downloads.sort(key=lambda entry: (entry['state'] != 'downloading', -entry['percent'], entry['title'].casefold()))
     with SPEED_LOCK:
         samples = list(SPEED_SAMPLES)
     return {

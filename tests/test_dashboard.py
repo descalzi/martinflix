@@ -675,6 +675,20 @@ class LiveTests(unittest.TestCase):
         self.assertEqual((second['title'], second['detail'], second['eta']), ('The Traitors', 'Season 4 · 9 episodes', None))
         self.assertEqual((third['title'], third['matched'], third['state']), ('linux.iso', False, 'queued'))
 
+    def test_downloads_are_ordered_by_progress_not_speed(self):
+        torrents = [
+            {'hashString': 'a', 'name': 'Fast.But.Early', 'status': 4, 'percentDone': 0.1, 'rateDownload': 9000000},
+            {'hashString': 'b', 'name': 'Waiting.Nearly.Done', 'status': 3, 'percentDone': 0.95, 'rateDownload': 0},
+            {'hashString': 'c', 'name': 'Slow.But.Nearly.Done', 'status': 4, 'percentDone': 0.9, 'rateDownload': 10},
+            {'hashString': 'd', 'name': 'Halfway', 'status': 4, 'percentDone': 0.5, 'rateDownload': 500000}]
+        rpc = lambda method, arguments=None, behind_vpn=None: {} if method == 'session-stats' else {'torrents': torrents}
+        with patch.object(server, 'transmission_url', return_value='http://transmission:9091/transmission/rpc'), \
+                patch.object(server, 'transmission_rpc', side_effect=rpc), \
+                patch.object(server, 'queued_titles', return_value={}):
+            data = server.live_transfer()
+        self.assertEqual([entry['title'] for entry in data['downloads']],
+                         ['Slow.But.Nearly.Done', 'Halfway', 'Fast.But.Early', 'Waiting.Nearly.Done'])
+
     def test_without_transmission_live_says_so(self):
         with patch.object(server, 'transmission_url', return_value=None):
             self.assertEqual(server.live_transfer(), {'available': False})
