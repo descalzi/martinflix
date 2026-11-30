@@ -582,6 +582,17 @@ function upcomingDay(stamp, options = {}) {
   return new Date(stamp).toLocaleDateString(undefined, format);
 }
 
+/** The running version at the foot of the sidebar: "v1.1.0 · Stable", or the build date and number on Edge. */
+function showVersion(current) {
+  const link = $('#rail-version');
+  link.hidden = !current?.version;
+  if (!current?.version) return;
+  const channel = CHANNEL_NAMES[current.channel] || current.channel;
+  const version = /^\d+\.\d+\.\d+$/.test(current.version) ? `v${current.version}` : current.version;
+  link.textContent = [version, channel].filter(Boolean).join(' · ');
+  link.title = `MartinFlix ${current.version}${channel ? `, ${channel} channel` : ''}${current.revision ? ` (${current.revision.slice(0, 7)})` : ''}`;
+}
+
 async function status() {
   try {
     const data = await get('/api/status');
@@ -593,6 +604,7 @@ async function status() {
     $('#nav-pin').hidden = !data.canChangePin;
     $('#nav-discover').hidden = !data.discover && page !== 'discover';
     showPasswordPending(data.passwordPending || []);
+    showVersion(data.release?.current);
     const newer = data.release?.available;
     $('#nav-update').hidden = !newer;
     if (page === 'overview') {
