@@ -21,6 +21,7 @@ from pathlib import Path
 
 from backups import NAME, BackupError, Backups
 from releases import Releases, UpdateError, secret_values, setup_arguments
+import registry
 import vpncheck
 
 # Restarting these ends the request that asked for it, so the controller answers first and restarts them after.
@@ -189,10 +190,11 @@ class Stack:
     def status(self):
         services = self.controllable()
         containers = self.containers()
-        newer = self.app_updates.available if self.app_updates else {}
+        newer = self.app_updates.waiting(containers) if self.app_updates else {}
         return {'services': {name: {**containers.get(name, {'state': 'missing'}), 'dependents': dependents(services, name),
                                     'canUpdate': self.updatable(spec),
-                                    'updateAvailable': name in newer and newer[name] == containers.get(name, {}).get('imageId')}
+                                    'updateAvailable': name in newer,
+                                    'updateFrom': newer.get(name, {}).get('from'), 'updateTo': newer.get(name, {}).get('to')}
                              for name, spec in services.items()},
                 'appUpdatesCheckedAt': self.app_updates.checked_at if self.app_updates else None}
 
@@ -221,9 +223,10 @@ class Stack:
         started = self.compose('up', '-d', '--no-deps', name)
         if started.returncode:
             raise RuntimeError(f'Starting {name} failed: {tail(started)}')
+        waiting = None
         if self.app_updates:
             # It runs the newest image now; the next check looks again.
-            self.app_updates.available.pop(name, None)
+            waiting = self.app_updates.available.pop(name, None)
         if self.containers().get(name, {}).get('id') == before:
             return {'updated': False, 'followed': [], 'image': services[name].get('image')}
         if follow:
@@ -231,16 +234,18 @@ class Stack:
             recreated = self.compose('up', '-d', '--no-deps', '--force-recreate', *follow)
             if recreated.returncode:
                 raise RuntimeError(f'Recreating {", ".join(follow)} failed: {tail(recreated)}')
-        return {'updated': True, 'followed': follow, 'image': services[name].get('image')}
+        return {'updated': True, 'followed': follow, 'image': services[name].get('image'), 'version': (waiting or {}).get('to')}
 
 
 class AppUpdates:
-    """Which apps have a newer image in their registry than the one they run, checked once a day.
+    """Which apps have a newer version in their registry than the one they run, checked once a day.
 
-    Nothing is downloaded: the controller has no internet access, so a short-lived container of the MartinFlix image
+    No image is downloaded: the controller has no internet access, so a short-lived container of the MartinFlix image
     asks each registry which digest the app's tag points at now (registry.py), and that is compared with the digests
-    of the image the app runs. Update on the Services page then downloads it. An app pinned to a version, such as
-    Listenarr, only changes when setup moves the pin.
+    of the image the app runs. For a tag that moved, a second run reads the app version from the new image's labels
+    and the release notes since the running version. A tag that moved to a rebuild of the same app version, as
+    LinuxServer does weekly, isn't shown. Update on the Services page then downloads it. An app pinned to a version,
+    such as Listenarr, only changes when setup moves the pin.
     """
 
     def __init__(self, stack, clock=time.time, sleep=time.sleep, busy=lambda: False):
@@ -248,30 +253,52 @@ class AppUpdates:
         self.clock = clock
         self.sleep = sleep
         self.busy = busy
-        # The image ID each app ran when its newer version was found: once it runs another, the flag goes.
+        # For each app with a newer version: the image ID it ran when that was found (once it runs another, the flag
+        # goes), the versions from and to, and the release notes in between.
         self.available = {}
         self.checked_at = None
         self.lock = threading.Lock()
 
-    def remote_digests(self, references):
+    def registry(self, *arguments):
         image = self.stack.config()['env'].get('MARTINFLIX_IMAGE')
         if not image:
             raise RuntimeError('the MartinFlix image is not known')
         result = self.stack.run(['run', '--rm', '--network', 'bridge', '--read-only', '--cap-drop', 'ALL',
                                  '--security-opt', 'no-new-privileges', '--user', '65534:65534', '--entrypoint', 'python',
-                                 image, '-B', '/app/deploy/controller/registry.py', *references], timeout=600)
+                                 image, '-B', '/app/deploy/controller/registry.py', *arguments], timeout=600)
         if result.returncode:
             raise RuntimeError('the registry check could not run: ' + tail(result, 300))
         return json.loads(result.stdout.strip().splitlines()[-1])
 
-    def running_digests(self, image_ids):
-        """The registry digests each running image was downloaded as, by image ID."""
+    def remote_digests(self, references):
+        return self.registry(*references)
+
+    def remote_details(self, versions):
+        """For each image reference: the app version its tag holds now and the release notes since `versions[ref]`."""
+        return self.registry('--details', *(f'{reference}={version or ""}' for reference, version in sorted(versions.items())))
+
+    def running_images(self, image_ids):
+        """The registry digests each running image was downloaded as, and the app version its labels give."""
         found = {}
         for image_id in image_ids:
-            inspected = self.stack.run(['image', 'inspect', '--format', '{{json .RepoDigests}}', image_id], timeout=60)
-            if not inspected.returncode:
-                found[image_id] = {entry.rpartition('@')[2] for entry in json.loads(inspected.stdout or '[]') or []}
+            inspected = self.stack.run(['image', 'inspect', image_id], timeout=60)
+            if inspected.returncode:
+                continue
+            item = (json.loads(inspected.stdout or '[]') or [{}])[0]
+            found[image_id] = {'digests': {entry.rpartition('@')[2] for entry in item.get('RepoDigests') or []},
+                               'version': registry.version_of((item.get('Config') or {}).get('Labels'))}
         return found
+
+    def waiting(self, containers):
+        """The updates still waiting: those for apps that still run the image they were found against."""
+        return {name: found for name, found in self.available.items()
+                if found.get('imageId') == containers.get(name, {}).get('imageId')}
+
+    def notes(self):
+        """What each waiting update changes, for the dashboard to show before updating."""
+        waiting = self.waiting(self.stack.containers())
+        return {name: {key: found.get(key) for key in ('from', 'to', 'releases', 'more', 'link')}
+                for name, found in waiting.items()}
 
     def check(self):
         if not self.lock.acquire(blocking=False):
@@ -286,13 +313,28 @@ class AppUpdates:
             if not running:
                 return
             remote = self.remote_digests(sorted({services[name] for name in running}))
-            local = self.running_digests(set(running.values()))
-            found = {}
+            local = self.running_images(set(running.values()))
+            moved = {}
             for name, image_id in running.items():
-                latest, have = remote.get(services[name]), local.get(image_id)
+                latest, have = remote.get(services[name]), local.get(image_id, {}).get('digests')
                 # An image built here, or a registry that didn't answer, is left alone.
                 if latest and have and latest not in have:
-                    found[name] = image_id
+                    moved[name] = image_id
+            try:
+                described = self.remote_details({services[name]: local[image_id]['version'] for name, image_id in moved.items()}) if moved else {}
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f'Reading what changed in app updates failed: {exc}', flush=True)
+                described = {}
+            found = {}
+            for name, image_id in moved.items():
+                have = local[image_id]['version']
+                detail = described.get(services[name]) or {}
+                latest = detail.get('version')
+                if have and latest and have == latest:
+                    # The same app version rebuilt, such as LinuxServer's weekly base image updates.
+                    continue
+                found[name] = {'imageId': image_id, 'from': have, 'to': latest, 'releases': detail.get('releases') or [],
+                               'more': detail.get('more') or 0, 'link': detail.get('link')}
             self.available = found
             self.checked_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
             if found:
@@ -379,6 +421,7 @@ class Handler(BaseHTTPRequestHandler):
             '/release': self.server.releases.status,
             '/release/brief': self.server.releases.brief,
             '/settings': self.server.releases.settings,
+            '/app-updates': lambda: self.server.stack.app_updates.notes() if self.server.stack.app_updates else {},
         }
         if self.path not in routes:
             self.send_json({'error': 'Not found.'}, 404)

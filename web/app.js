@@ -142,7 +142,7 @@ function serviceCard(service, groupServices) {
       <div><h4>${title}</h4><p>${esc(app.role)}</p></div>
       ${statusChip(service)}
     </div>
-    ${service.control?.updateAvailable ? `<p class="service-update"><span class="badge ok">Update available</span></p>` : ''}
+    ${service.control?.updateAvailable ? `<p class="service-update">${updateBadge(service)}</p>` : ''}
     ${tone === 'ok' || !service.status ? '' : `<p class="service-detail">${esc(service.status)}</p>`}
     ${appHealth(service)}
     ${localOnly ? '<p class="service-note">Its web page only opens on the host itself. Rerun setup with your LAN address to reach it from here.</p>' : ''}
@@ -151,6 +151,14 @@ function serviceCard(service, groupServices) {
     ${unavailable.length ? `<p class="service-warning">${icon('alert', ' icon-small')}Check ${esc(relatedNames(unavailable))}</p>` : ''}
     ${controlButtons(service)}
   </li>`;
+}
+
+/** The waiting update, with the versions from and to when the image says which. A rebuild of the same version isn't
+ * shown at all: the controller leaves those out. */
+function updateBadge(service) {
+  const {updateFrom: from, updateTo: to} = service.control;
+  const text = from && to ? `${from} → ${to}` : to ? `Version ${to} available` : 'Update available';
+  return `<span class="badge ok" title="Update available">${from && to ? '<span class="sr-only">Update available: </span>' : ''}${esc(text)}</span>`;
 }
 
 /** Restart and Update, when the controller can act on this app. They show when the card is hovered or focused,
@@ -221,7 +229,7 @@ function gatewayBar(service) {
     ${appIcon(service.name)}
     <div class="gateway-name"><h4>${esc(app.name)}</h4><p>${esc(app.role)}</p></div>
     ${statusChip(service)}
-    ${service.control?.updateAvailable ? `<span class="badge ok">Update available</span>` : ''}
+    ${service.control?.updateAvailable ? updateBadge(service) : ''}
     ${controlButtons(service, test)}
     ${vpn ? `<div class="vpn-slot">${vpnResult()}</div>` : ''}
   </div>`;
@@ -353,9 +361,13 @@ function controlText(action, service) {
       busy: `${verb === 'Start' ? 'Starting' : 'Restarting'}…`,
     };
   }
+  const {updateAvailable, updateFrom: from, updateTo: to} = service.control;
+  const versions = updateAvailable && to ? (from ? ` from ${from} to ${to}` : ` to ${to}`) : '';
   return {
     title: `Update ${name}?`, verb: 'Update',
-    detail: `Downloads the newest ${name} image and, if there is one, recreates ${name} with it${after ? `, then ${after}` : ''}. Your settings stay. This can take a few minutes.`,
+    detail: versions
+      ? `Updates ${name}${versions} and recreates it with the new image${after ? `, then ${after}` : ''}. Your settings stay. This can take a few minutes.`
+      : `Downloads the newest ${name} image and, if there is one, recreates ${name} with it${after ? `, then ${after}` : ''}. Your settings stay. This can take a few minutes.`,
     busy: 'Updating…',
   };
 }
@@ -450,9 +462,46 @@ function askPin(text, send, after) {
   $('#control-detail').textContent = text.detail;
   $('#control-pin').value = '';
   $('#control-error').hidden = true;
+  $('#control-notes').hidden = true;
+  $('#control-notes').innerHTML = '';
+  $('#control-dialog').classList.remove('has-notes');
   setPinBusy(false);
   $('#control-dialog').showModal();
   $('#control-pin').focus();
+}
+
+/** What's new in a waiting app update, under the Update question. Fetched only then, since it can be long. */
+function noteLines(lines) {
+  if (!lines?.length) return '<p class="muted">No notes for this release.</p>';
+  return `<ul>${lines.map(line => `<li${line.heading ? ' class="note-heading"' : line.more ? ' class="muted"' : ''}>${esc(line.text)}</li>`).join('')}</ul>`;
+}
+
+function releaseNotes(item) {
+  const external = (href, label) => `<a class="text-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}${icon('external')}<span class="sr-only"> (opens in a new tab)</span></a>`;
+  if (!item?.releases?.length) {
+    return `<p class="muted">No release notes found for this version.</p>${item?.link ? external(item.link, 'Release notes') : ''}`;
+  }
+  const releases = item.releases.map(release => `<section>
+      <h3>${esc(release.version)}${release.date ? ` <span class="muted">${esc(when(release.date, {day: 'numeric', month: 'short', year: 'numeric'}))}</span>` : ''}</h3>
+      ${noteLines(release.notes)}
+      ${release.url ? external(release.url, 'Full notes') : ''}
+    </section>`).join('');
+  const more = item.more ? `<p class="muted">And ${item.more} earlier release${item.more === 1 ? '' : 's'}. ${item.link ? external(item.link, 'All releases') : ''}</p>` : '';
+  return `<h3 class="notes-title">What’s new</h3><div class="release-notes" tabindex="0" aria-label="What’s new">${releases}${more}</div>`;
+}
+
+async function showUpdateNotes(service) {
+  const box = $('#control-notes');
+  box.innerHTML = '<p class="muted">Loading what’s new…</p>';
+  box.hidden = false;
+  $('#control-dialog').classList.add('has-notes');
+  try {
+    const notes = await get('/api/app-updates');
+    if (pinRequest?.service !== service.name) return;
+    box.innerHTML = releaseNotes(notes[service.name]);
+  } catch {
+    if (pinRequest?.service === service.name) box.innerHTML = '<p class="muted">What’s new couldn’t be loaded.</p>';
+  }
 }
 
 let pinBusy = false;
@@ -511,6 +560,8 @@ function setupControls() {
       // Apps take a little while to report healthy again after a restart.
       setTimeout(status, 15000);
     });
+    pinRequest.service = service.name;
+    if (action === 'update' && service.control.updateAvailable) showUpdateNotes(service);
   });
   $('#control-cancel').addEventListener('click', () => dialog.close());
   // A running action cannot be stopped, so Escape waits for it like the Cancel button does.

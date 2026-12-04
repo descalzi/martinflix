@@ -496,6 +496,21 @@
   .button-small .icon { width: 15px; height: 15px; }
   .control-notice { margin-bottom: var(--space-4); padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm); background: var(--ok-bg); color: var(--ok); font-weight: 500; }
   .control-dialog { width: min(420px, calc(100vw - 2 * var(--space-4))); padding: var(--space-5); border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--fg); box-shadow: var(--shadow); }
+  .control-dialog.has-notes { width: min(560px, calc(100vw - 2 * var(--space-4))); }
+  /* What's new in an app update scrolls inside its box, so the PIN field stays in view. */
+  .control-notes { margin-bottom: var(--space-2); }
+  .control-notes .notes-title { font-size: var(--text-sm); font-weight: 600; margin-bottom: var(--space-1); }
+  .release-notes {
+    max-height: min(320px, 45vh); overflow-y: auto; overscroll-behavior: contain;
+    padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm);
+  }
+  .release-notes:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .release-notes section + section { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--border); }
+  .release-notes h3 { font-size: var(--text-sm); font-weight: 600; }
+  .release-notes ul { margin: var(--space-1) 0 0; padding-left: var(--space-4); }
+  .release-notes li { overflow-wrap: anywhere; padding: 2px 0; }
+  .release-notes li.note-heading { list-style: none; margin: var(--space-2) 0 0 calc(-1 * var(--space-4)); font-weight: 600; }
+  .release-notes .text-link { min-height: 32px; }
   .control-dialog::backdrop { background: rgb(10 20 16 / .55); }
   .control-dialog form { display: grid; gap: var(--space-2); }
   .control-dialog h2 { font-size: var(--text-lg); }

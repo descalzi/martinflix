@@ -145,8 +145,9 @@ def apply_control_status(services, control):
         followers = [CATALOG_NAMES.get(name, name) for name in info.get('dependents', [])]
         service['control'] = {'followers': [name for name in followers if name in CATALOG['apps'] and name not in HELPERS],
                               'canUpdate': info.get('canUpdate', True),
-                              # The controller's daily check has downloaded a newer image than the one running.
-                              'updateAvailable': bool(info.get('updateAvailable'))}
+                              # The controller's daily check found a newer version than the one running, and which.
+                              'updateAvailable': bool(info.get('updateAvailable')),
+                              'updateFrom': info.get('updateFrom'), 'updateTo': info.get('updateTo')}
         if info.get('state') != 'running':
             service['state'] = 'exited' if info.get('state') in ('exited', 'dead') else info.get('state', 'unknown')
             code = info.get('exitCode')
@@ -185,7 +186,9 @@ def control_message(result):
         return f'{name} restarted' + (f', then {listed}.' if followed else '.')
     if not result.get('updated'):
         return f'{name} already runs the newest image.'
-    return f'{name} updated' + (f', and {listed} restarted with it.' if followed else '.')
+    version = result.get('version')
+    return f'{name} updated' + (f' to {version}' if isinstance(version, str) and version else '') + (
+        f', and {listed} restarted with it.' if followed else '.')
 
 
 GITHUB_API = 'https://api.github.com'
@@ -2395,6 +2398,14 @@ class Handler(BaseHTTPRequestHandler):
                     'passwordPending': password_pending() if form_login and not self.server.password_setup_required else [],
                     'catalog': catalog}
             self.send_json(data)
+        elif path == '/api/app-updates':
+            # What each waiting app update changes: shown before updating, so it is only fetched then.
+            try:
+                result = controller_request('/app-updates', timeout=10)
+            except ControllerError as exc:
+                self.send_json({'error': str(exc)}, 502)
+                return
+            self.send_json({CATALOG_NAMES.get(name, name): item for name, item in (result or {}).items()})
         elif path in ('/api/system', '/api/settings'):
             try:
                 result = controller_request('/release' if path == '/api/system' else '/settings', timeout=15)

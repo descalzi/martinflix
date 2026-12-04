@@ -1,15 +1,24 @@
-"""Ask image registries for the digest each tag points at now, without downloading anything.
+"""Ask image registries what each tag points at now, without downloading any image.
 
 The controller has no internet access, so it runs this in a short-lived container of the MartinFlix image on
-Docker's ordinary network. A HEAD request for a manifest returns its digest in a header; registries don't count it as
-a download. Usage: registry.py IMAGE... prints {"IMAGE": "sha256:..." or null, ...} as JSON.
+Docker's ordinary network. Two uses:
+
+  registry.py IMAGE...
+      prints {"IMAGE": "sha256:..." or null, ...}: the digest each tag points at, from a HEAD request for its manifest,
+      which registries don't count as a download.
+  registry.py --details IMAGE=VERSION...
+      for tags that moved, prints {"IMAGE": {"version": ..., "releases": [...], "more": ..., "link": ...}}: the app
+      version in the new image's labels (its small config file, not its layers), and, when that differs from VERSION,
+      the app's release notes after VERSION up to the new one, from GitHub or, for Plex, plex.tv.
 """
 import json
+import platform
 import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 # A multi-platform index first, then a single manifest, in Docker's and OCI's formats.
 ACCEPT = ', '.join((
@@ -18,6 +27,51 @@ ACCEPT = ', '.join((
 DOCKER_HUB = 'registry-1.docker.io'
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
 TIMEOUT = 20
+GITHUB_API = 'https://api.github.com'
+PLEX_DOWNLOADS = 'https://plex.tv/api/downloads/5.json'
+PLEX_NOTES = 'https://forums.plex.tv/t/plex-media-server/30447'
+# Where each app's release notes are, by image repository. LinuxServer images package the upstream app.
+UPSTREAM = {
+    'linuxserver/sonarr': 'Sonarr/Sonarr', 'linuxserver/radarr': 'Radarr/Radarr',
+    'linuxserver/prowlarr': 'Prowlarr/Prowlarr', 'linuxserver/bazarr': 'morpheus65535/bazarr',
+    'linuxserver/transmission': 'transmission/transmission', 'flaresolverr/flaresolverr': 'FlareSolverr/FlareSolverr',
+    'advplyr/audiobookshelf': 'advplyr/audiobookshelf', 'listenarrs/listenarr': 'Listenarrs/Listenarr',
+}
+PLEX = frozenset({'linuxserver/plex', 'plexinc/pms-docker'})
+MAX_RELEASES = 5
+MAX_LINES = 30
+ARCHITECTURES = {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}
+
+
+def app_version(raw):
+    """The app's own version from an image's version label, or None.
+
+    LinuxServer adds its build number (4.0.14.2939-ls283), Alpine packages a revision (4.0.6-r4) and Plex a commit
+    (1.41.3.9314-a0bfb8370). None of those change the app, so they are dropped: a weekly rebuild of the same app
+    version is not an update worth showing.
+    """
+    if not isinstance(raw, str):
+        return None
+    version = raw.strip()
+    version = re.sub(r'^Linuxserver\.io version:-\s*(\S+).*$', r'\1', version)
+    version = re.sub(r'-ls\d+$', '', version)
+    version = re.sub(r'-r\d+$', '', version)
+    version = re.sub(r'-[0-9a-f]{7,40}$', '', version)
+    version = version.removeprefix('v')
+    return version if re.fullmatch(r'\d+(\.\d+)+([-+.][0-9A-Za-z.-]+)?', version) else None
+
+
+def version_of(labels):
+    """The app version an image's labels give, or None."""
+    labels = labels or {}
+    for key in ('org.opencontainers.image.version', 'build_version', 'version'):
+        if found := app_version(labels.get(key)):
+            return found
+    return None
+
+
+def version_key(version):
+    return tuple(int(part) for part in re.findall(r'\d+', version or ''))
 
 
 def parse(reference):
@@ -52,39 +106,215 @@ def bearer_token(challenge, repository, opener):
     return body.get('token') or body.get('access_token')
 
 
+class RegistryRedirects(urllib.request.HTTPRedirectHandler):
+    """Keeps the registry token for registry requests only.
+
+    lscr.io sends every request on to ghcr.io, which needs the token, but registries serve config files from a CDN
+    (a signed address outside /v2/) that must not get it.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not urllib.parse.urlsplit(newurl).path.startswith('/v2/'):
+            new.remove_header('Authorization')
+        return new
+
+
+def default_opener():
+    return urllib.request.build_opener(RegistryRedirects)
+
+
+class Registry:
+    """Requests to one registry repository, with the anonymous pull token it asks for."""
+
+    def __init__(self, host, repository, opener):
+        self.host, self.repository, self.opener = host, repository, opener
+        self.token = None
+
+    def open(self, path, accept=ACCEPT, method='GET'):
+        url = f'https://{self.host}/v2/{self.repository}/{path}'
+        for attempt in range(2):
+            headers = {'Accept': accept}
+            if self.token:
+                headers['Authorization'] = f'Bearer {self.token}'
+            try:
+                return self.opener.open(urllib.request.Request(url, headers=headers, method=method), timeout=TIMEOUT)
+            except urllib.error.HTTPError as exc:
+                challenge = exc.headers.get('WWW-Authenticate', '')
+                exc.close()
+                if exc.code != 401 or attempt or not challenge.lower().startswith('bearer'):
+                    return None
+                self.token = bearer_token(challenge, self.repository, self.opener)
+                if not self.token:
+                    return None
+        return None
+
+    def json(self, path, accept=ACCEPT):
+        response = self.open(path, accept)
+        if response is None:
+            return None
+        with response:
+            return json.loads(response.read(4 * 1024 * 1024))
+
+
 def remote_digest(reference, opener=None):
     """The digest the tag points at in its registry now, or None if it can't be read."""
-    opener = opener or urllib.request.build_opener()
     parsed = parse(reference)
     if not parsed:
         return None
     host, repository, tag = parsed
-    url = f'https://{host}/v2/{repository}/manifests/{urllib.parse.quote(tag)}'
-    headers = {'Accept': ACCEPT}
-    for attempt in range(2):
-        try:
-            with opener.open(urllib.request.Request(url, headers=headers, method='HEAD'), timeout=TIMEOUT) as response:
-                digest = response.headers.get('Docker-Content-Digest', '')
-            return digest if DIGEST.fullmatch(digest) else None
-        except urllib.error.HTTPError as exc:
-            challenge = exc.headers.get('WWW-Authenticate', '')
-            exc.close()
-            if exc.code != 401 or attempt or not challenge.lower().startswith('bearer'):
-                return None
-            token = bearer_token(challenge, repository, opener)
-            if not token:
-                return None
-            headers['Authorization'] = f'Bearer {token}'
-    return None
+    response = Registry(host, repository, opener or default_opener()).open(f'manifests/{urllib.parse.quote(tag)}', method='HEAD')
+    if response is None:
+        return None
+    with response:
+        digest = response.headers.get('Docker-Content-Digest', '')
+    return digest if DIGEST.fullmatch(digest) else None
 
 
-def main(references):
+def remote_labels(reference, opener=None, machine=None):
+    """The labels of the image the tag points at now, for this computer's architecture: two small JSON files."""
+    parsed = parse(reference)
+    if not parsed:
+        return None
+    host, repository, tag = parsed
+    registry = Registry(host, repository, opener or default_opener())
+    manifest = registry.json(f'manifests/{urllib.parse.quote(tag)}')
+    if manifest and 'manifests' in manifest:
+        architecture = ARCHITECTURES.get(machine or platform.machine(), 'amd64')
+        entries = [entry for entry in manifest['manifests'] if (entry.get('platform') or {}).get('architecture') not in (None, 'unknown')]
+        chosen = next((entry for entry in entries if entry['platform'].get('architecture') == architecture
+                       and entry['platform'].get('os', 'linux') == 'linux'), entries[0] if entries else None)
+        manifest = registry.json(f'manifests/{chosen["digest"]}') if chosen else None
+    config = (manifest or {}).get('config', {}).get('digest')
+    if not config or not DIGEST.fullmatch(config):
+        return None
+    blob = registry.json(f'blobs/{config}', accept='application/json, */*')
+    return ((blob or {}).get('config') or {}).get('Labels') or {}
+
+
+def note_lines(body):
+    """Release notes as short plain lines: Markdown, links, commit hashes and contributor lists taken out."""
+    lines = []
+    fenced = False
+    for raw in (body or '').replace('\r', '').splitlines():
+        text = raw.strip()
+        if text.startswith('```'):
+            fenced = not fenced
+            continue
+        if fenced or not text or text.startswith(('<!--', '|', '---')):
+            continue
+        heading = text.startswith('#') or bool(re.fullmatch(r'\*\*[^*]+\*\*:?', text))
+        text = re.sub(r'^#+\s*|^[-*+]\s+|^\d+\.\s+', '', text)
+        text = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', text)
+        text = re.sub(r'\[([^\]]+)\]\([^)]*\)', r'\1', text)
+        text = re.sub(r'<[^>]+>', '', text)
+        text = re.sub(r'(\*\*|__|`)', '', text)
+        text = re.sub(r'^[0-9a-f]{7,40}\s+', '', text).strip()
+        if not text or text.lower().startswith(('full changelog', 'new contributors')) or 'made their first contribution' in text:
+            continue
+        if len(lines) == MAX_LINES:
+            lines.append({'text': 'And more: see the full notes.', 'more': True})
+            break
+        lines.append({'text': text[:300], 'heading': True} if heading else {'text': text[:300]})
+    return lines
+
+
+def github_json(path, opener):
+    request = urllib.request.Request(GITHUB_API + path, headers={
+        'Accept': 'application/vnd.github+json', 'User-Agent': 'MartinFlix controller'})
+    with opener.open(request, timeout=TIMEOUT) as response:
+        return json.loads(response.read(8 * 1024 * 1024))
+
+
+def github_releases(repository, have, latest, opener):
+    """Releases after `have` up to `latest`, newest first. Without `have`, only `latest` (or the newest release)."""
+    found = []
+    for release in github_json(f'/repos/{repository}/releases?per_page=30', opener):
+        if release.get('draft') or release.get('prerelease'):
+            continue
+        version = app_version(release.get('tag_name'))
+        if not version:
+            continue
+        key = version_key(version)
+        if latest and key > version_key(latest):
+            continue
+        if have and key <= version_key(have):
+            continue
+        found.append({'version': version, 'date': release.get('published_at'), 'url': release.get('html_url'),
+                      'notes': note_lines(release.get('body'))})
+    found.sort(key=lambda item: version_key(item['version']), reverse=True)
+    if not have:
+        found = found[:1]
+    return found
+
+
+def plex_release(latest, opener):
+    """The newest public Plex Media Server for Linux and what it adds and fixes, if that is the version on offer."""
+    request = urllib.request.Request(PLEX_DOWNLOADS, headers={'Accept': 'application/json', 'User-Agent': 'MartinFlix controller'})
+    with opener.open(request, timeout=TIMEOUT) as response:
+        linux = (json.loads(response.read(2 * 1024 * 1024)).get('computer') or {}).get('Linux') or {}
+    version = app_version(linux.get('version'))
+    if not version or (latest and version != latest):
+        return []
+    notes = []
+    for title, field in (('New', 'items_added'), ('Fixed', 'items_fixed')):
+        items = [line.strip() for line in (linux.get(field) or '').splitlines() if line.strip()]
+        if items:
+            notes.append({'text': title, 'heading': True})
+            notes.extend({'text': item[:300]} for item in items)
+    if len(notes) > MAX_LINES:
+        notes = notes[:MAX_LINES] + [{'text': 'And more: see the full notes.', 'more': True}]
+    date = linux.get('release_date')
+    published = (datetime.fromtimestamp(date, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                 if isinstance(date, int) and not isinstance(date, bool) else None)
+    return [{'version': version, 'date': published, 'url': PLEX_NOTES, 'notes': notes}]
+
+
+def details(reference, have, opener=None):
+    """What a moved tag now holds: its app version and, if that is new, the release notes since `have`."""
+    opener = opener or default_opener()
+    parsed = parse(reference)
+    if not parsed:
+        return None
+    repository = parsed[1]
+    try:
+        latest = version_of(remote_labels(reference, opener))
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        latest = None
+    result = {'version': latest, 'releases': [], 'more': 0, 'link': None}
+    if latest and have and latest == have:
+        return result
+    try:
+        if repository in PLEX:
+            result['releases'] = plex_release(latest, opener)
+            result['link'] = PLEX_NOTES
+        elif repository in UPSTREAM:
+            releases = github_releases(UPSTREAM[repository], have, latest, opener)
+            result['releases'], result['more'] = releases[:MAX_RELEASES], max(0, len(releases) - MAX_RELEASES)
+            result['link'] = f'https://github.com/{UPSTREAM[repository]}/releases'
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    if not latest and result['releases']:
+        # No version label on the image: its tag follows the app's newest release.
+        result['version'] = result['releases'][0]['version']
+    return result
+
+
+def main(arguments):
     found = {}
-    for reference in references:
-        try:
-            found[reference] = remote_digest(reference)
-        except (OSError, ValueError):
-            found[reference] = None
+    if arguments[:1] == ['--details']:
+        for argument in arguments[1:]:
+            reference, _, have = argument.partition('=')
+            try:
+                found[reference] = details(reference, app_version(have))
+            except (OSError, ValueError):
+                found[reference] = None
+    else:
+        for reference in arguments:
+            try:
+                found[reference] = remote_digest(reference)
+            except (OSError, ValueError):
+                found[reference] = None
     print(json.dumps(found))
 
 
