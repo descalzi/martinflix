@@ -64,7 +64,7 @@ docker run --rm -it --pull always -v /var/run/docker.sock:/var/run/docker.sock -
   ghcr.io/descalzi/martinflix:stable export --backup-dir /mnt/martinflix/Backups
 ```
 
-Add `--check` first to see what it found: each app, where the old stack keeps media, which folder Plex sees it in, and any app on another image tag. An app on another tag of the same image, such as Radarr's `nightly`, stays on that tag after the move, because its database may be newer than the latest release understands.
+Add `--check` first to see what it found: each app, where the old stack keeps media, which folder Plex sees it in, and any app on another image tag. An app on another tag of the same image, such as Radarr's `nightly`, stays on that tag after the move, because its database may be newer than the latest release understands. Each time setup runs afterwards, including MartinFlix updates from the dashboard, it compares the version the app runs with the one `latest` holds, and moves the app to `latest` as soon as `latest` has caught up.
 
 **2. Restore** the export with `--restore` as for any backup. On top of a usual restore, setup then adopts the old stack once:
 

@@ -32,6 +32,7 @@ from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'controller'))
 from controller import hash_pin, valid_pin  # noqa: E402
+import registry  # noqa: E402
 import restore  # noqa: E402
 from configure import (AppApi, BazarrApi, TransmissionRpc, adopt_legacy, configure_apps, configure_webhooks, configure_bazarr, ensure_arr_login,
                        ensure_bazarr_login, seed_transmission_defaults, ensure_audiobookshelf, ensure_listenarr_login,
@@ -801,6 +802,68 @@ APP_IMAGES = {'sonarr': 'lscr.io/linuxserver/sonarr', 'radarr': 'lscr.io/linuxse
               'prowlarr': 'lscr.io/linuxserver/prowlarr', 'bazarr': 'lscr.io/linuxserver/bazarr',
               'audiobookshelf': 'ghcr.io/advplyr/audiobookshelf', 'listenarr': 'ghcr.io/listenarrs/listenarr'}
 IMAGE_TAG = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+
+
+def tags_to_release(image_tags, running, latest):
+    """The adopted tags an app can leave for latest: those whose latest release is at least the version it runs.
+
+    An app carried over from another stack on another tag (Radarr's nightly, say) can't move to latest while latest
+    is older, since its database may be newer than latest understands. Once latest catches up, it moves. Versions that
+    can't be read keep the app where it is.
+    """
+    return {app: tag for app, tag in image_tags.items()
+            if running.get(app) and latest.get(app)
+            and registry.version_key(latest[app]) >= registry.version_key(running[app])}
+
+
+def running_app_version(project, app):
+    """The app version the project's container for `app` runs, from its image labels, or None."""
+    listed = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=com.docker.compose.project={project}',
+                             '--filter', f'label=com.docker.compose.service={app}'],
+                            capture_output=True, text=True, timeout=30)
+    ids = listed.stdout.split() if not listed.returncode else []
+    if not ids:
+        return None
+    inspected = subprocess.run(['docker', 'inspect', '--format', '{{json .Config.Labels}}', ids[0]],
+                               capture_output=True, text=True, timeout=30)
+    try:
+        return registry.version_of(json.loads(inspected.stdout)) if not inspected.returncode else None
+    except ValueError:
+        return None
+
+
+def release_adopted_tags(state, options, project):
+    """Move apps on an adopted tag to latest once latest has caught up with what they run, and remember it."""
+    image_tags = options.get('image_tags')
+    if not isinstance(image_tags, dict) or not image_tags:
+        return options
+    running, latest = {}, {}
+    for app in image_tags:
+        if app not in APP_IMAGES:
+            continue
+        running[app] = running_app_version(project, app)
+        try:
+            latest[app] = registry.version_of(registry.remote_labels(f'{APP_IMAGES[app]}:latest'))
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            latest[app] = None
+    released = tags_to_release(image_tags, running, latest)
+    for app, tag in image_tags.items():
+        name = APP_LABELS.get(app, app.capitalize())
+        if app in released:
+            print(f'{name} moves from its {tag} images to latest ({latest[app]}), which has caught up with the '
+                  f'{running[app]} it runs.', flush=True)
+        elif running.get(app) and latest.get(app):
+            print(f'{name} stays on its {tag} images until latest catches up: it runs {running[app]}, latest is '
+                  f'{latest[app]}.', flush=True)
+    if not released:
+        return options
+    options = {**options, 'image_tags': {app: tag for app, tag in image_tags.items() if app not in released}}
+    if not options['image_tags']:
+        del options['image_tags']
+    write_secret(state / 'install-options.json', json.dumps(options))
+    return options
+
+
 PLEX_CLAIM_HELP = """
 Link the new Plex server to your Plex account with a claim code: sign in at https://plex.tv/claim and copy the
 code it shows. It only lasts four minutes, so get it now. Leave it blank to claim the server later in Plex Web."""
@@ -1371,8 +1434,8 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
         raise ValueError('The saved image tags are not valid. Remove image_tags from install-options.json and rerun.')
     running = {*APPS, *downloads, *(AUDIOBOOK_APPS if audiobooks else ())}
     if tagged := {app: tag for app, tag in image_tags.items() if app in running}:
-        # Apps that came from another stack on another tag of the same image (Radarr's nightly, say) stay on it: their
-        # databases may be newer than the latest release understands.
+        # Apps that came from another stack on another tag of the same image (Radarr's nightly, say) stay on it until
+        # latest catches up with them (release_adopted_tags): their databases may be newer than latest understands.
         tag_overlay = overlay_file.with_name('image-tags-compose.json')
         tag_overlay.write_text(json.dumps({'services': {app: {'image': f'{APP_IMAGES[app]}:{tag}'}
                                                         for app, tag in tagged.items()}}))
@@ -1534,6 +1597,8 @@ def install(args, overlay_file):
         elif args.dashboard_bind is None and not args.reset:
             print('This installation was created before setup remembered its address, and its dashboard is not running. '
                   'If you open MartinFlix from another device, add --dashboard-bind with the VM’s LAN address.', flush=True)
+    if existing and not args.reset and not args.restore and current.get('image_tags'):
+        current = release_adopted_tags(state, current, old_project)
     # A reset discards the saved options, so validate the new installation as if it were fresh.
     previous = {} if args.reset else current
     if (args.reset or not existing) and not args.media_path:

@@ -323,5 +323,35 @@ class ReportTests(unittest.TestCase):
         report.finish(True)
 
 
+class AdoptedTagTests(unittest.TestCase):
+    """Apps carried over on another tag, such as Radarr's nightly, move to latest once latest catches up."""
+
+    def test_an_app_moves_to_latest_only_once_latest_has_caught_up(self):
+        tags = {'radarr': 'nightly', 'bazarr': 'development', 'sonarr': 'develop'}
+        running = {'radarr': '7.1.2.11038', 'bazarr': '1.5.1', 'sonarr': '4.0.15.2941'}
+        latest = {'radarr': '7.0.3.10918', 'bazarr': '1.5.2', 'sonarr': '4.0.15.2941'}
+        self.assertEqual(install.tags_to_release(tags, running, latest), {'bazarr': 'development', 'sonarr': 'develop'})
+
+    def test_versions_that_cannot_be_read_keep_the_app_where_it_is(self):
+        tags = {'radarr': 'nightly', 'bazarr': 'development'}
+        self.assertEqual(install.tags_to_release(tags, {'radarr': None, 'bazarr': '1.5.1'}, {'radarr': '9.0', 'bazarr': None}), {})
+
+    def test_the_released_tags_are_remembered(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            os.chmod(state, 0o700)
+            options = {'project': 'p', 'image_tags': {'radarr': 'nightly', 'bazarr': 'development'}}
+            versions = {'radarr': ('7.1.2.11038', '7.0.3.10918'), 'bazarr': ('1.5.1', '1.5.2')}
+            with patch.object(install, 'running_app_version', lambda project, app: versions[app][0]), \
+                    patch.object(install.registry, 'remote_labels',
+                                 lambda reference: {'org.opencontainers.image.version': versions[reference.split('/')[-1].split(':')[0]][1]}), \
+                    patch('sys.stdout', new_callable=io.StringIO) as output:
+                result = install.release_adopted_tags(state, options, 'p')
+            self.assertEqual(result['image_tags'], {'radarr': 'nightly'})
+            self.assertEqual(json.loads((state / 'install-options.json').read_text())['image_tags'], {'radarr': 'nightly'})
+            self.assertIn('Radarr stays on its nightly images until latest catches up', output.getvalue())
+            self.assertIn('Bazarr moves from its development images to latest (1.5.2)', output.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()
