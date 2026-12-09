@@ -262,6 +262,51 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(found['version'], '4.0.14.2939')
         self.assertFalse(any('api.github.com' in url for url, _ in opener.requests))
 
+    def test_test_branches_are_read_from_the_image_tag(self):
+        self.assertEqual(registry.image_branch('nightly'), 'nightly')
+        self.assertEqual(registry.image_branch('develop-5.17.0.9608-ls150'), 'develop')
+        for tag in ('latest', '4.0.14.2939-ls283', '', None):
+            self.assertIsNone(registry.image_branch(tag))
+
+    def test_a_nightly_radarr_reads_the_apps_own_update_feed(self):
+        feed = [{'version': '7.1.2.11038', 'releaseDate': '2026-12-07T17:37:33.844662', 'branch': 'nightly', 'changes': None},
+                {'version': '7.1.1.11037', 'releaseDate': '2026-12-07T16:41:08', 'branch': 'nightly', 'changes': {'new': [], 'fixed': []}},
+                {'version': '7.1.1.11035', 'releaseDate': '2026-12-07T14:14:43', 'branch': 'nightly',
+                 'changes': {'new': ['Support for parsing H.266'], 'fixed': ['Keep **Set-Cookie** headers separate']}},
+                {'version': '7.1.1.11003', 'releaseDate': '2026-12-02T18:46:45', 'branch': 'nightly', 'changes': {}}]
+        base = 'https://lscr.io/v2/linuxserver/radarr/'
+        opener = JsonOpener({base + 'manifests/nightly': {'config': {'digest': D['e']}},
+                             base + f'blobs/{D["e"]}': {'config': {'Labels': {'org.opencontainers.image.version': '7.1.2.11038-ls40'}}},
+                             'https://radarr.servarr.com/v1/update/nightly/changes': feed})
+        found = registry.details('lscr.io/linuxserver/radarr:nightly', '7.1.1.11003', opener)
+        self.assertEqual(found['version'], '7.1.2.11038')
+        self.assertEqual([item['version'] for item in found['releases']], ['7.1.1.11035'], 'the builds with notes')
+        self.assertEqual(found['unnoted'], 2)
+        self.assertEqual(found['releases'][0]['notes'], [{'text': 'New', 'heading': True}, {'text': 'Support for parsing H.266'},
+                                                         {'text': 'Fixed', 'heading': True}, {'text': 'Keep Set-Cookie headers separate'}])
+        self.assertEqual(found['releases'][0]['date'], '2026-12-07T14:14:43Z')
+        self.assertIsNone(found['link'], 'nightlies have no GitHub page')
+        self.assertFalse(any('api.github.com' in url for url, _ in opener.requests))
+
+    def test_a_release_sonarr_reads_the_main_branch_and_links_each_release(self):
+        feed = [{'version': '4.0.15.2941', 'releaseDate': '2026-12-01T00:00:00', 'changes': {'fixed': ['A fix']}}]
+        base = 'https://lscr.io/v2/linuxserver/sonarr/'
+        opener = JsonOpener({base + 'manifests/latest': {'config': {'digest': D['e']}},
+                             base + f'blobs/{D["e"]}': {'config': {'Labels': {'org.opencontainers.image.version': '4.0.15.2941-ls290'}}},
+                             'https://services.sonarr.tv/v1/update/main/changes': feed})
+        found = registry.details('lscr.io/linuxserver/sonarr:latest', '4.0.14.2939', opener)
+        self.assertEqual(found['releases'][0]['url'], 'https://github.com/Sonarr/Sonarr/releases/tag/v4.0.15.2941')
+        self.assertEqual(found['link'], 'https://github.com/Sonarr/Sonarr/releases')
+
+    def test_when_the_feed_fails_a_develop_image_falls_back_to_github_pre_releases(self):
+        releases = [{'tag_name': 'v7.1.1.11035', 'body': '- H.266', 'prerelease': True, 'draft': False, 'html_url': 'u'}]
+        base = 'https://lscr.io/v2/linuxserver/radarr/'
+        opener = JsonOpener({base + 'manifests/develop': {'config': {'digest': D['e']}},
+                             base + f'blobs/{D["e"]}': {'config': {'Labels': {'org.opencontainers.image.version': '7.1.1.11035-ls280'}}},
+                             'https://api.github.com/repos/Radarr/Radarr/releases': releases})
+        found = registry.details('lscr.io/linuxserver/radarr:develop', '7.1.1.11003', opener)
+        self.assertEqual([item['version'] for item in found['releases']], ['7.1.1.11035'])
+
     def test_plex_notes_come_from_plex_tv_when_they_match(self):
         downloads = {'computer': {'Linux': {'version': '1.41.4.9463-630c9f557', 'release_date': 1733000000,
                                             'items_added': '(Music) Something new', 'items_fixed': 'A crash\nAnother crash'}}}

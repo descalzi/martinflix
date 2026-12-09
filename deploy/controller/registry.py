@@ -38,6 +38,13 @@ UPSTREAM = {
     'advplyr/audiobookshelf': 'advplyr/audiobookshelf', 'listenarrs/listenarr': 'Listenarrs/Listenarr',
 }
 PLEX = frozenset({'linuxserver/plex', 'plexinc/pms-docker'})
+# Sonarr, Radarr and Prowlarr publish every build, nightlies included, with its changes on their own update service,
+# which the apps use themselves. GitHub only has some of those builds, most marked pre-release.
+SERVARR = {'linuxserver/sonarr': ('https://services.sonarr.tv/v1/update', 'main'),
+           'linuxserver/radarr': ('https://radarr.servarr.com/v1/update', 'master'),
+           'linuxserver/prowlarr': ('https://prowlarr.servarr.com/v1/update', 'master')}
+SERVARR_QUERY = '?os=linux&runtime=netcore&arch=x64'
+TEST_BRANCHES = ('develop', 'nightly')
 MAX_RELEASES = 5
 MAX_LINES = 30
 ARCHITECTURES = {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}
@@ -226,11 +233,12 @@ def github_json(path, opener):
         return json.loads(response.read(8 * 1024 * 1024))
 
 
-def github_releases(repository, have, latest, opener):
-    """Releases after `have` up to `latest`, newest first. Without `have`, only `latest` (or the newest release)."""
+def github_releases(repository, have, latest, opener, prereleases=False):
+    """Releases after `have` up to `latest`, newest first. Without `have`, only `latest` (or the newest release).
+    Pre-releases count only for an image that follows a test branch, such as develop."""
     found = []
     for release in github_json(f'/repos/{repository}/releases?per_page=30', opener):
-        if release.get('draft') or release.get('prerelease'):
+        if release.get('draft') or (release.get('prerelease') and not prereleases):
             continue
         version = app_version(release.get('tag_name'))
         if not version:
@@ -246,6 +254,48 @@ def github_releases(repository, have, latest, opener):
     if not have:
         found = found[:1]
     return found
+
+
+def image_branch(tag):
+    """The test branch an image tag follows, such as develop for develop-5.17.0.9608-ls150, or None for releases."""
+    first = (tag or '').lower().split('-')[0]
+    return first if first in TEST_BRANCHES else None
+
+
+def in_range(items, have, latest):
+    """Items after `have` up to `latest`, newest first; without `have`, only the newest. Builds without notes are left
+    out when others have some, and counted."""
+    chosen = sorted((item for item in items if (not latest or version_key(item['version']) <= version_key(latest))
+                     and (not have or version_key(item['version']) > version_key(have))),
+                    key=lambda item: version_key(item['version']), reverse=True)
+    if not have:
+        chosen = chosen[:1]
+    noted = [item for item in chosen if item['notes']]
+    return (noted, len(chosen) - len(noted)) if noted else (chosen[:1], max(0, len(chosen) - 1))
+
+
+def servarr_releases(service, branch, have, latest, opener):
+    """Builds on the app's own update branch after `have` up to `latest`, with what each adds and fixes."""
+    request = urllib.request.Request(f'{service}/{branch}/changes{SERVARR_QUERY}', headers={
+        'Accept': 'application/json', 'User-Agent': 'MartinFlix controller'})
+    with opener.open(request, timeout=TIMEOUT) as response:
+        entries = json.loads(response.read(4 * 1024 * 1024))
+    items = []
+    for entry in entries:
+        version = app_version(entry.get('version'))
+        if not version:
+            continue
+        changes = entry.get('changes') or {}
+        text = []
+        for title, field in (('New', 'new'), ('Fixed', 'fixed')):
+            listed = [str(line) for line in changes.get(field) or [] if str(line).strip()]
+            if listed:
+                text.append(f'# {title}')
+                text.extend(f'- {line}' for line in listed)
+        released = entry.get('releaseDate')
+        items.append({'version': version, 'url': None, 'notes': note_lines('\n'.join(text)),
+                      'date': released + 'Z' if isinstance(released, str) and re.fullmatch(r'[\d\-T:.]+', released) else released})
+    return in_range(items, have, latest)
 
 
 def plex_release(latest, opener):
@@ -281,17 +331,33 @@ def details(reference, have, opener=None):
         latest = version_of(remote_labels(reference, opener))
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         latest = None
-    result = {'version': latest, 'releases': [], 'more': 0, 'link': None}
+    result = {'version': latest, 'releases': [], 'more': 0, 'unnoted': 0, 'link': None}
     if latest and have and latest == have:
         return result
+    branch = image_branch(parsed[2])
     try:
         if repository in PLEX:
             result['releases'] = plex_release(latest, opener)
             result['link'] = PLEX_NOTES
-        elif repository in UPSTREAM:
-            releases = github_releases(UPSTREAM[repository], have, latest, opener)
+        elif repository in UPSTREAM or repository in SERVARR:
+            github = UPSTREAM.get(repository)
+            # Nightly builds aren't on GitHub, so there is no page of notes to send anyone to.
+            result['link'] = f'https://github.com/{github}/releases' if github and branch != 'nightly' else None
+            releases, unnoted = [], 0
+            if repository in SERVARR:
+                service, default = SERVARR[repository]
+                try:
+                    releases, unnoted = servarr_releases(service, branch or default, have, latest, opener)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    releases = []
+                if result['link']:
+                    for release in releases:
+                        release['url'] = f'https://github.com/{github}/releases/tag/v{release["version"]}'
+            if not releases and github:
+                releases = github_releases(github, have, latest, opener, prereleases=bool(branch))
+                unnoted = 0
             result['releases'], result['more'] = releases[:MAX_RELEASES], max(0, len(releases) - MAX_RELEASES)
-            result['link'] = f'https://github.com/{UPSTREAM[repository]}/releases'
+            result['unnoted'] = unnoted
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
     if not latest and result['releases']:

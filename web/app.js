@@ -487,7 +487,8 @@ function releaseNotes(item) {
       ${release.url ? external(release.url, 'Full notes') : ''}
     </section>`).join('');
   const more = item.more ? `<p class="muted">And ${item.more} earlier release${item.more === 1 ? '' : 's'}. ${item.link ? external(item.link, 'All releases') : ''}</p>` : '';
-  return `<h3 class="notes-title">What’s new</h3><div class="release-notes" tabindex="0" aria-label="What’s new">${releases}${more}</div>`;
+  const unnoted = item.unnoted ? `<p class="muted">${item.unnoted} other build${item.unnoted === 1 ? '' : 's'} in between ${item.unnoted === 1 ? 'has' : 'have'} no notes.</p>` : '';
+  return `<h3 class="notes-title">What’s new</h3><div class="release-notes" tabindex="0" aria-label="What’s new">${releases}${more}${unnoted}</div>`;
 }
 
 async function showUpdateNotes(service) {

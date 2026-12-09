@@ -297,7 +297,7 @@ class AppUpdates:
     def notes(self):
         """What each waiting update changes, for the dashboard to show before updating."""
         waiting = self.waiting(self.stack.containers())
-        return {name: {key: found.get(key) for key in ('from', 'to', 'releases', 'more', 'link')}
+        return {name: {key: found.get(key) for key in ('from', 'to', 'releases', 'more', 'unnoted', 'link')}
                 for name, found in waiting.items()}
 
     def check(self):
@@ -334,7 +334,8 @@ class AppUpdates:
                     # The same app version rebuilt, such as LinuxServer's weekly base image updates.
                     continue
                 found[name] = {'imageId': image_id, 'from': have, 'to': latest, 'releases': detail.get('releases') or [],
-                               'more': detail.get('more') or 0, 'link': detail.get('link')}
+                               'more': detail.get('more') or 0, 'unnoted': detail.get('unnoted') or 0,
+                               'link': detail.get('link')}
             self.available = found
             self.checked_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
             if found:
