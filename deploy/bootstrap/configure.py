@@ -280,9 +280,33 @@ def ensure_bazarr_login(api, initial_password):
     return True
 
 
-def configure_bazarr(api, arr_keys, *, seed=False, opensubtitles=None):
+def bazarr_allowed_hosts(current, *, behind_vpn, address):
+    """The host names Bazarr must answer for MartinFlix to keep working, merged into what it already allows.
+
+    Bazarr refuses requests whose Host header is not on general.allowed_hosts once the list has any entry, and it
+    adds nothing for you. MartinFlix reaches it as localhost or 127.0.0.1 (container health check, nightly backup),
+    by its Compose name from the dashboard (gluetun when it shares the VPN's network, bazarr otherwise), and on the
+    address setup configures it through. Names already listed are kept. Returns the new list, or None when nothing
+    changes: on a Bazarr without the setting, or when the list holds "*" (checking switched off on purpose).
+    """
+    if current is None or '*' in current:
+        return None
+    wanted = list(current)
+    known = {name.strip().lower().rstrip('.') for name in current}
+    for name in ('localhost', '127.0.0.1', 'gluetun' if behind_vpn else 'bazarr', address):
+        if name and name.lower() not in known:
+            wanted.append(name)
+            known.add(name.lower())
+    return wanted if wanted != list(current) else None
+
+
+def configure_bazarr(api, arr_keys, *, seed=False, opensubtitles=None, behind_vpn=False, address=None):
     """Connect Bazarr to Sonarr and Radarr on every run; apply the reference choices once."""
     fields = []
+    general = api.get_settings().get('general') or {}
+    hosts = bazarr_allowed_hosts(general.get('allowed_hosts'), behind_vpn=behind_vpn, address=address)
+    if hosts:
+        fields += [('settings-general-allowed_hosts', name) for name in hosts]
     for app in ('sonarr', 'radarr'):
         # Bazarr reaches both apps by their Compose service names on the stack's network.
         fields += [(f'settings-general-use_{app}', 'true'), (f'settings-{app}-ip', app),
@@ -297,6 +321,9 @@ def configure_bazarr(api, arr_keys, *, seed=False, opensubtitles=None):
         fields += [('languages-enabled', code) for code in BAZARR_LANGUAGES]
         fields.append(('languages-profiles', json.dumps(BAZARR_PROFILES)))
     api.save(fields)
+    if hosts:
+        print(f'   Bazarr: allowed host names are {", ".join(hosts)}. Add any other names you open it by under '
+              'Settings → General → Allowed hosts.', flush=True)
     if seed:
         print('   Bazarr: subtitle providers, languages and the "All Languages" and "Not-English" profiles are set.', flush=True)
         if not opensubtitles:

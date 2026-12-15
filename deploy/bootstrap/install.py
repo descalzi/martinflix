@@ -2089,7 +2089,8 @@ def run_installation(plan, state, previous, mode='install'):
         print(f'{step}. Configuring library defaults and checking app connections…', flush=True)
         REPORT.step('Configuring the apps and checking their connections')
         if bazarr:
-            configure_bazarr(bazarr, arr_keys, seed=seed_bazarr, opensubtitles=opensubtitles)
+            configure_bazarr(bazarr, arr_keys, seed=seed_bazarr, opensubtitles=opensubtitles,
+                             behind_vpn=download_network == 'vpn', address=download_address)
             if seed_bazarr:
                 options['bazarr_defaults_applied'] = True
                 write_secret(state / 'install-options.json', json.dumps(options))

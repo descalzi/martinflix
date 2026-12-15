@@ -178,6 +178,8 @@ Add `--enable-bazarr` (with `--media-path`) to install Bazarr on port 6767. It u
 
 OpenSubtitles.com needs an account, so setup asks for its username and password in the terminal. Leave the username blank to skip it; the other providers still work, and you can add the login later under Bazarr's **Settings → Providers**. Later changes you make in Bazarr are kept.
 
+Bazarr only answers requests for host names on its **Allowed hosts** list, which protects it against DNS rebinding. On every install and update, setup makes sure the list holds the names MartinFlix itself uses: `localhost`, `127.0.0.1`, `gluetun` (or `bazarr` when the download apps are not behind the VPN), and the LAN address it was installed on. Names you have added yourself are kept. If you open Bazarr by any other name, such as `martinflix.local`, a Tailscale name or a reverse-proxy domain, add it under Bazarr's **Settings → General → Allowed hosts**. A list containing `*` switches the check off, and setup then leaves it alone.
+
 ### Audiobooks with Audiobookshelf and Listenarr
 
 Add `--enable-audiobooks` (with `--media-path`), or turn on **Audiobooks** under **Settings** in the dashboard, to install two apps together:

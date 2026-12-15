@@ -275,11 +275,33 @@ class BazarrTests(unittest.TestCase):
             (state / 'config/config.yaml').write_text("auth:\n  apikey: 0123abcd\n  type: form\n")
             self.assertFalse(install.bazarr_needs_login(state))
 
-    def fields(self, **options):
+    def fields(self, allowed_hosts=None, **options):
         api = SimpleNamespace(saved=[])
         api.save = api.saved.extend
+        api.get_settings = lambda: {'general': {} if allowed_hosts is None else {'allowed_hosts': allowed_hosts}}
         configure.configure_bazarr(api, {'sonarr': 'skey', 'radarr': 'rkey'}, **options)
         return api.saved
+
+    def hosts(self, **options):
+        with patch('builtins.print'):
+            return [value for name, value in self.fields(**options) if name == 'settings-general-allowed_hosts']
+
+    def test_empty_allowed_hosts_get_the_names_martinflix_uses(self):
+        self.assertEqual(self.hosts(allowed_hosts=[], behind_vpn=True, address='192.168.5.204'),
+                         ['localhost', '127.0.0.1', 'gluetun', '192.168.5.204'])
+        self.assertEqual(self.hosts(allowed_hosts=[], behind_vpn=False, address='127.0.0.1'),
+                         ['localhost', '127.0.0.1', 'bazarr'])
+
+    def test_names_already_allowed_are_kept_and_only_missing_ones_added(self):
+        self.assertEqual(self.hosts(allowed_hosts=['martinflix.local', 'LOCALHOST', '192.168.5.204'],
+                                    behind_vpn=True, address='192.168.5.204'),
+                         ['martinflix.local', 'LOCALHOST', '192.168.5.204', '127.0.0.1', 'gluetun'])
+
+    def test_allowed_hosts_are_left_alone_when_complete_switched_off_or_unsupported(self):
+        complete = ['localhost', '127.0.0.1', 'gluetun', '192.168.5.204']
+        self.assertEqual(self.hosts(allowed_hosts=complete, behind_vpn=True, address='192.168.5.204'), [])
+        self.assertEqual(self.hosts(allowed_hosts=['*'], behind_vpn=True, address='192.168.5.204'), [])
+        self.assertEqual(self.hosts(behind_vpn=True, address='192.168.5.204'), [])
 
     def test_connects_to_sonarr_and_radarr_every_run(self):
         with patch('builtins.print'):
