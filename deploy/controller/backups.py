@@ -4,7 +4,7 @@ Each backup is a folder named by its start time, holding one archive per app and
 checksums. Apps with their own backup feature (Sonarr, Radarr, Prowlarr, Bazarr, Audiobookshelf) are asked to make
 one, so their databases are copied consistently while they run. Plex's databases are copied with Plex's own SQLite.
 Listenarr has no backup feature, so it is paused for the moment its files are copied. Transmission's settings and
-torrent list, and MartinFlix's options and secrets, are copied as files.
+torrent list, Jackett's settings, and MartinFlix's options and secrets, are copied as files.
 
 The folder is written as a hidden ".partial" folder and renamed when complete, so a backup either exists whole or not
 at all. Old backups are thinned to the last 14 plus one a week for 8 weeks.
@@ -35,6 +35,8 @@ PLEX_PREFERENCES = 'Library/Application Support/Plex Media Server/Preferences.xm
 PLEX_SQLITE = '/usr/lib/plexmediaserver/Plex SQLite'
 # Listenarr's settings, database and the keys its logins are signed with. Its caches and logs are left out.
 LISTENARR_FILES = ('config.json', 'database', 'dataprotection-keys', 'appsettings')
+# Jackett's settings and indexers, and the keys their saved logins are encrypted with. Its logs are left out.
+JACKETT_FILES = ('ServerConfig.json', 'Indexers', 'DataProtection')
 AUDIOBOOKSHELF_PORT = 13378
 # Setup's own files: options, the dashboard's password hash and keys, VPN credentials and the PIN hash.
 MARTINFLIX_FILES = ('install-options.json', 'dashboard-auth', 'dashboard-data', 'dashboard-secrets', 'download-secrets',
@@ -197,6 +199,13 @@ class Backups:
             self.stack.compose('unpause', 'listenarr', timeout=60)
         return destination
 
+    def capture_jackett(self, state, target):
+        destination = target / 'jackett.tar.gz'
+        with tarfile.open(destination, 'w:gz') as archive:
+            for name in JACKETT_FILES:
+                add_tree(archive, state / 'jackett/Jackett' / name, name)
+        return destination
+
     def capture_transmission(self, state, target):
         destination = target / 'transmission.tar.gz'
         with tarfile.open(destination, 'w:gz') as archive:
@@ -248,6 +257,8 @@ class Backups:
             steps.append(('audiobookshelf', lambda target: self.capture_audiobookshelf(state, target)))
         if 'listenarr' in services:
             steps.append(('listenarr', lambda target: self.capture_listenarr(state, target)))
+        if 'jackett' in services:
+            steps.append(('jackett', lambda target: self.capture_jackett(state, target)))
         if 'plex' in services:
             steps.append(('plex', lambda target: self.capture_plex(state, target)))
         steps.append(('martinflix', lambda target: self.capture_martinflix(state, target)))

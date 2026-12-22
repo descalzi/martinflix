@@ -22,6 +22,7 @@
     "radarr": {"name": "Radarr", "role": "Film library", "icon": "radarr", "web": {"port": 7878}, "installer": {"env": "RADARR"}},
     "audiobookshelf": {"name": "Audiobookshelf", "role": "Audiobook player", "icon": "audiobookshelf", "web": {"port": 13378}, "installer": {"env": "AUDIOBOOKSHELF"}},
     "listenarr": {"name": "Listenarr", "role": "Audiobook library", "icon": "listenarr", "web": {"port": 4545}, "installer": {"env": "LISTENARR"}},
+    "jackett": {"name": "Jackett", "role": "Audiobook search", "icon": "jackett", "note": "No web page. Listenarr searches AudioBook Bay through it."},
     "bookorbit-db": {"name": "PostgreSQL", "role": "BookOrbit database", "icon": "postgresql", "note": "No web page. BookOrbit stores its library here."},
     "bookorbit-app": {"name": "BookOrbit", "role": "Book library", "icon": "bookorbit", "web": {"port": 3001}},
     "homepage": {"name": "Homepage", "role": "App launcher", "icon": "homepage", "web": {"port": 3000}},
@@ -30,7 +31,7 @@
     "bookshelf": {"name": "Bookshelf", "role": "Optional book automation", "icon": "bookshelf", "web": {"port": 8787}, "optional": true}
   },
   "branches": {
-    "nordvpn": {"title": "VPN network", "description": "Gluetun sends these apps’ traffic through NordVPN.", "members": ["transmission-daemon", "flaresolverr", "prowlarr", "bazarr"]},
+    "nordvpn": {"title": "VPN network", "description": "Gluetun sends these apps’ traffic through NordVPN.", "members": ["transmission-daemon", "flaresolverr", "prowlarr", "bazarr", "jackett"]},
     "bookorbit-db": {"title": "BookOrbit database", "description": "BookOrbit starts after PostgreSQL is healthy.", "members": ["bookorbit-app"]}
   },
   "startAfter": {

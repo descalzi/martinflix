@@ -104,6 +104,57 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(install.listenarr_needs_login(self.root / 'missing'))
 
 
+class JackettTests(unittest.TestCase):
+    setUp = PlanTests.setUp
+    plan = PlanTests.plan
+
+    def test_it_comes_with_audiobooks_and_transmission_on_the_download_route(self):
+        options = dict(media_path=str(self.media), enable_audiobooks=True)
+        self.assertFalse(self.plan(**options)['jackett'], 'nothing could download what it finds')
+        for network, mode in (('direct', None), ('vpn', 'service:gluetun')):
+            with patch.object(Path, 'is_char_device', return_value=True):
+                plan = self.plan(download_client='transmission', download_network=network, **options)
+            self.assertTrue(plan['jackett'])
+            self.assertEqual(plan['compose'][plan['compose'].index('jackett') - 1], '--profile')
+            services = json.loads((self.root / 'downloads.json').read_text())['services']
+            self.assertEqual(services['jackett'].get('network_mode'), mode)
+            self.assertEqual(services['dashboard']['environment']['MARTINFLIX_JACKETT'], '1')
+            self.assertFalse(any('9117' in port for port in services.get('gluetun', {}).get('ports', [])), 'it has no login')
+            self.assertNotIn('jackett', plan['ports'])
+
+    def test_a_new_jackett_starts_with_the_indexer_and_an_existing_one_is_left_alone(self):
+        folder = self.root / 'jackett'
+        folder.mkdir(mode=0o700)
+        install.seed_jackett(folder)
+        indexer = folder / 'Jackett/Indexers/audiobookbay.json'
+        self.assertEqual(json.loads(indexer.read_text())[0]['value'], 'https://audiobookbay.lu/')
+        (folder / 'Jackett/ServerConfig.json').write_text(json.dumps({'APIKey': ' jkey '}))
+        self.assertEqual(install.wait_for_jackett_key(folder), 'jkey')
+        indexer.unlink()
+        install.seed_jackett(folder)
+        self.assertFalse(indexer.exists(), 'removed in Jackett, so not added again')
+
+    def test_listenarr_gets_it_once_for_manual_searches_and_follows_its_key_and_route(self):
+        def configure_indexer(api, key='jkey', **options):
+            configure.configure_jackett_indexer(api, key, indexer='audiobookbay', log=lambda *a, **k: None,
+                                                **{'behind_vpn': True, 'add': False, **options})
+        api = FakeListenarr()
+        configure_indexer(api)
+        self.assertEqual(api.state['indexers'], [], 'removed in Listenarr, so not added again')
+        configure_indexer(api, add=True)
+        [entry] = api.state['indexers']
+        self.assertEqual(entry['url'], 'http://gluetun:9117/api/v2.0/indexers/audiobookbay/results/torznab/api')
+        self.assertEqual((entry['enableAutomaticSearch'], entry['enableRss'], entry['enableInteractiveSearch']), (False, False, True))
+        entry.update(id=7, name='Mine', enableAutomaticSearch=True)
+        api.calls.clear()
+        configure_indexer(api, add=True)
+        self.assertEqual([call[0] for call in api.calls], ['GET'], 'nothing moved')
+        configure_indexer(api, key='new', behind_vpn=False)
+        [entry] = api.state['indexers']
+        self.assertEqual((entry['url'].split('/')[2], entry['apiKey']), ('jackett:9117', 'new'))
+        self.assertEqual((entry['name'], entry['enableAutomaticSearch']), ('Mine', True), 'your changes stay')
+
+
 class AudiobookshelfServer(BaseHTTPRequestHandler):
     """Enough of Audiobookshelf's API for setup: first-run account, sign-in, API keys and libraries."""
     state = None
@@ -242,6 +293,9 @@ class FakeListenarr:
             return {'addedCount': len(added), 'total': 5}
         if route.startswith('qualityprofile/') and method == 'PUT':
             state['qualityprofile'] = [payload if item['id'] == payload['id'] else item for item in state['qualityprofile']]
+            return payload
+        if route.startswith('indexers/') and method == 'PUT':
+            state['indexers'] = [payload if item['id'] == payload['id'] else item for item in state['indexers']]
             return payload
         if route.startswith('indexers/') and method == 'DELETE':
             state['indexers'] = [item for item in state['indexers'] if str(item['id']) != route.split('/')[1]]
@@ -398,6 +452,24 @@ class BackupAndRestoreTests(unittest.TestCase):
         self.assertTrue((aside / 'audiobookshelf/metadata/items/li_9/cover.jpg').is_file())
         self.assertEqual(restore.LABELS['audiobookshelf'], 'Audiobookshelf')
 
+    def test_jackett_is_backed_up_and_restored(self):
+        folder = self.state / 'jackett/Jackett'
+        (folder / 'Indexers').mkdir(parents=True)
+        (folder / 'ServerConfig.json').write_text('{"APIKey": "then"}')
+        (folder / 'Indexers/audiobookbay.json').write_text('[]')
+        (folder / 'log.txt').write_text('left out')
+        stack = FakeStack(self.state)
+        stack.controllable = lambda: {'jackett': {}}
+        taker = backups.Backups(stack, clock=lambda: 0, sleep=lambda _: None)
+        self.assertEqual(taker.run('manual')['errors'], [])
+        backup = taker.root() / os.listdir(taker.root())[0]
+        with tarfile.open(backup / 'jackett.tar.gz') as archive:
+            self.assertNotIn('log.txt', archive.getnames())
+        (folder / 'ServerConfig.json').write_text('{"APIKey": "now"}')
+        restore.Restorer(self.state, self.root / 'aside', log=lambda *_: None).restore(restore.Backup(backup))
+        self.assertEqual((folder / 'ServerConfig.json').read_text(), '{"APIKey": "then"}')
+        self.assertTrue((folder / 'Indexers/audiobookbay.json').is_file())
+
     def test_listenarr_is_unpaused_even_if_copying_fails(self):
         stack = FakeStack(self.state)
         taker = backups.Backups(stack, clock=lambda: 0, sleep=lambda _: None)
@@ -460,6 +532,10 @@ class DashboardTests(unittest.TestCase):
         groups = {group['name']: [service['name'] for service in group['services']] for group in status['groups']}
         self.assertEqual(groups['Audiobooks'], ['audiobookshelf', 'listenarr'])
         self.assertNotIn('listenarr', groups['Library apps'])
+        self.assertNotIn('jackett', groups['Library apps'])
+        with patch.dict('os.environ', {**self.environment, 'MARTINFLIX_JACKETT': '1'}, clear=True), \
+                patch.object(server.ARR_OPENER, 'open', side_effect=fake_open):
+            self.assertIn('jackett', [service['name'] for group in server.container_status()['groups'] for service in group['services']])
         for name in ('audiobookshelf', 'listenarr'):
             self.assertTrue((ROOT / 'web/assets' / f'{server.CATALOG["apps"][name]["icon"]}.webp').is_file())
 

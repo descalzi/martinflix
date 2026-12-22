@@ -32,13 +32,14 @@ MARTINFLIX_ENTRIES = ('install-options.json', 'dashboard-auth', 'dashboard-data'
                       'controller/pin-hash')
 # Settings that describe this machine rather than the stack: where things are and how they're reached.
 MACHINE_OPTIONS = ('project', 'container_prefix', 'media_path', 'backup_dir', 'dashboard_bind', 'ports', 'channel')
-ORDER = ('martinflix', 'sonarr', 'radarr', 'prowlarr', 'bazarr', 'transmission', 'audiobookshelf', 'listenarr', 'plex')
+ORDER = ('martinflix', 'sonarr', 'radarr', 'prowlarr', 'bazarr', 'transmission', 'audiobookshelf', 'listenarr', 'jackett', 'plex')
 LABELS = {'martinflix': 'MartinFlix', 'sonarr': 'Sonarr', 'radarr': 'Radarr', 'prowlarr': 'Prowlarr',
           'bazarr': 'Bazarr', 'transmission': 'Transmission', 'audiobookshelf': 'Audiobookshelf',
-          'listenarr': 'Listenarr', 'plex': 'Plex'}
+          'listenarr': 'Listenarr', 'jackett': 'Jackett', 'plex': 'Plex'}
 # Audiobookshelf's backup: its database, and each book's and author's details and covers by folder.
 AUDIOBOOKSHELF_FOLDERS = {'metadata-items/': 'metadata/items', 'metadata-authors/': 'metadata/authors'}
 LISTENARR_ENTRIES = ('config.json', 'database', 'dataprotection-keys', 'appsettings')
+JACKETT_ENTRIES = ('ServerConfig.json', 'Indexers', 'DataProtection')
 
 
 class RestoreError(ValueError):
@@ -326,6 +327,14 @@ class Restorer:
             self.move_aside(folder / top)
         for name, source, _ in self.tar_entries(archive_path):
             if name.parts[0] in LISTENARR_ENTRIES:
+                self.write(source, folder / name)
+
+    def jackett(self, archive_path):
+        folder = self.state / 'jackett/Jackett'
+        for top in JACKETT_ENTRIES:
+            self.move_aside(folder / top)
+        for name, source, _ in self.tar_entries(archive_path):
+            if name.parts[0] in JACKETT_ENTRIES:
                 self.write(source, folder / name)
 
     def plex(self, archive_path):

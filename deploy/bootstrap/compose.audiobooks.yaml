@@ -56,6 +56,25 @@ services:
       retries: 20
       start_period: 5m
 
+  # Jackett searches AudioBook Bay for Listenarr. It has no login, so no port is published: only the stack's own
+  # network reaches it. Setup adds its network route, the same as the download apps'.
+  jackett:
+    container_name: ${MARTINFLIX_NAMES:?}-jackett
+    profiles: [jackett]
+    image: lscr.io/linuxserver/jackett:latest
+    restart: unless-stopped
+    environment:
+      PUID: "${MARTINFLIX_UID:?Run the bootstrap script}"
+      PGID: "${MARTINFLIX_GID:?Run the bootstrap script}"
+    volumes:
+      - "${MARTINFLIX_STATE_DIR}/jackett:/config"
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:9117/UI/Login]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 5m
+
   dashboard:
     environment:
       MARTINFLIX_AUDIOBOOKS: "1"

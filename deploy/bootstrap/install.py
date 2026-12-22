@@ -36,7 +36,7 @@ import registry  # noqa: E402
 import restore  # noqa: E402
 from configure import (AppApi, BazarrApi, TransmissionRpc, adopt_legacy, configure_apps, configure_webhooks, configure_bazarr, ensure_arr_login,
                        ensure_bazarr_login, seed_transmission_defaults, ensure_audiobookshelf, ensure_listenarr_login,
-                       configure_listenarr, audiobookshelf_signs_in)
+                       configure_listenarr, audiobookshelf_signs_in, configure_jackett_indexer)
 
 COMPOSE_FILE = Path(__file__).resolve().with_name('compose.yaml')
 APP_DIR = COMPOSE_FILE.parents[2]
@@ -75,6 +75,10 @@ AUDIOBOOK_PORTS = {'audiobookshelf': 13378, 'listenarr': 4545}
 AUDIOBOOKS_FOLDER = 'Audiobooks'
 # Transmission files Listenarr's downloads under this category, beside Sonarr's and Radarr's.
 AUDIOBOOK_DOWNLOADS = 'downloads/complete/listenarr'
+# Jackett lets Listenarr search AudioBook Bay, which Prowlarr has no indexer for. It comes with audiobooks when
+# Transmission is there to download what it finds, and takes the download apps' network route.
+JACKETT_INDEXER = 'audiobookbay'
+JACKETT_SITE = 'https://audiobookbay.lu/'
 CONTAINER_PORTS = {'dashboard': 8765, 'sonarr': 8989, 'radarr': 7878, **DOWNLOAD_PORTS, **AUDIOBOOK_PORTS}
 DEFAULT_PORTS = {**CONTAINER_PORTS, 'transmission_peer': 51155}
 TRANSMISSION_SETTINGS = Path(__file__).resolve().with_name('transmission-settings.json')
@@ -209,6 +213,31 @@ def wait_for_listenarr_key(state_dir):
             return key.strip()
         time.sleep(1)
     raise ValueError('Listenarr did not write its API key in time. Check its Compose logs and rerun.')
+
+
+def seed_jackett(state_dir):
+    """Give a new Jackett its AudioBook Bay indexer. Written before the first start, because adding it through Jackett
+    needs the site to answer at that moment, and it sometimes doesn't."""
+    folder = state_dir / 'Jackett'
+    if (folder / 'ServerConfig.json').exists():
+        return
+    for path in (folder, folder / 'Indexers'):
+        private_directory(path)
+    indexer = folder / 'Indexers' / f'{JACKETT_INDEXER}.json'
+    if not indexer.exists():
+        write_secret(indexer, json.dumps([{'id': 'sitelink', 'type': 'inputstring', 'name': 'Site Link', 'value': JACKETT_SITE}]))
+
+
+def wait_for_jackett_key(state_dir):
+    for _ in range(60):
+        try:
+            key = json.loads((state_dir / 'Jackett/ServerConfig.json').read_text()).get('APIKey')
+        except (OSError, ValueError, AttributeError):
+            key = None
+        if isinstance(key, str) and key.strip():
+            return key.strip()
+        time.sleep(1)
+    raise ValueError('Jackett did not write its API key in time. Check its Compose logs and rerun.')
 
 
 def audiobooks_need_login(state, options):
@@ -1222,7 +1251,7 @@ def running_settings(published):
     return bind, ports
 
 
-def download_overlay(apps, ports, behind_vpn):
+def download_overlay(apps, ports, behind_vpn, jackett=False):
     services = {'dashboard': {'environment': {
         'MARTINFLIX_DOWNLOAD_APPS': ','.join(apps),
         'MARTINFLIX_DOWNLOAD_GATEWAY': 'gluetun' if behind_vpn else '',
@@ -1235,7 +1264,9 @@ def download_overlay(apps, ports, behind_vpn):
             'type': 'bind', 'source': '${MARTINFLIX_STATE_DIR}/download-secrets/transmission_password',
             'target': '/run/transmission-password', 'bind': {'create_host_path': False},
         }]
-    for app in apps:
+    if jackett:
+        services['dashboard']['environment']['MARTINFLIX_JACKETT'] = '1'
+    for app in (*apps, *(['jackett'] if jackett else [])):
         configuration = services.setdefault(app, {})
         if behind_vpn:
             configuration.update(network_mode='service:gluetun', depends_on={
@@ -1328,7 +1359,7 @@ def reset_installation(state, project):
         archive = Path(tempfile.mkdtemp(prefix='reset-backup-', dir=state))
         managed = ('install-options.json', 'dashboard-auth', 'dashboard-data', 'dashboard-secrets', 'download-secrets',
                    'downloads-compose.json', 'sonarr', 'radarr', 'prowlarr', 'transmission', 'bazarr', 'gluetun',
-                   'controller', 'plex', 'plex-gpu-compose.json', *AUDIOBOOK_APPS)
+                   'controller', 'plex', 'plex-gpu-compose.json', *AUDIOBOOK_APPS, 'jackett')
         moved = []
         try:
             for name in managed:
@@ -1373,6 +1404,7 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
     if audiobooks and not media:
         raise ValueError('Audiobooks are kept in your media directory. Specify it with --media-path.')
     audiobooks_name = audiobooks_folder(media, previous) if audiobooks else previous.get('audiobooks_folder')
+    jackett = audiobooks and 'transmission' in downloads
     plex = bool(args.enable_plex or previous.get('plex'))
     plex_name = (args.plex_name if args.plex_name is not None else previous.get('plex_name') or PLEX_DEFAULT_NAME).strip()
     if not re.fullmatch(r'[\w][\w .()\'-]{0,49}', plex_name):
@@ -1422,12 +1454,14 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
     if vpn:
         compose += ['-f', str(COMPOSE_FILE.with_name('compose.vpn.yaml'))]
     if downloads:
-        overlay_file.write_text(json.dumps(download_overlay(downloads, ports, download_network == 'vpn')))
+        overlay_file.write_text(json.dumps(download_overlay(downloads, ports, download_network == 'vpn', jackett)))
         compose += ['-f', str(COMPOSE_FILE.with_name('compose.downloads.yaml')), '-f', str(overlay_file)]
         for app in downloads:
             compose += ['--profile', app]
     if audiobooks:
         compose += ['-f', str(COMPOSE_FILE.with_name('compose.audiobooks.yaml'))]
+        if jackett:
+            compose += ['--profile', 'jackett']
     image_tags = previous.get('image_tags') or {}
     if not isinstance(image_tags, dict) or any(app not in APP_IMAGES or not isinstance(tag, str) or not IMAGE_TAG.fullmatch(tag)
                                                for app, tag in image_tags.items()):
@@ -1526,7 +1560,7 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
         'vpn': vpn, 'vpn_country': vpn_country, 'vpn_city': vpn_city, 'options': options, 'ports': ports,
         'bind': bind, 'compose': compose, 'environment': environment, 'app_dirs': app_dirs,
         'bootstrapping_arr': bootstrapping_arr, 'bootstrapping_prowlarr': bootstrapping_prowlarr, 'bindings': bindings,
-        'audiobooks': audiobooks, 'bootstrapping_audiobooks': bootstrapping_audiobooks,
+        'audiobooks': audiobooks, 'jackett': jackett, 'bootstrapping_audiobooks': bootstrapping_audiobooks,
         'control': True, 'change_pin': bool(getattr(args, 'change_pin', False)),
         'set_tmdb_key': bool(getattr(args, 'set_tmdb_key', False)),
         'set_plex_token': bool(getattr(args, 'set_plex_token', False)),
@@ -1853,6 +1887,7 @@ def run_installation(plan, state, previous, mode='install'):
     app_dirs, bootstrapping_arr = plan['app_dirs'], plan['bootstrapping_arr']
     bootstrapping_prowlarr = plan['bootstrapping_prowlarr']
     audiobooks, bootstrapping_audiobooks = plan.get('audiobooks'), plan.get('bootstrapping_audiobooks')
+    jackett = plan.get('jackett')
     project = options['project']
     private_directory(state)
 
@@ -1980,6 +2015,9 @@ def run_installation(plan, state, previous, mode='install'):
         if audiobooks:
             for folder in ('config', 'metadata'):
                 private_directory(state / 'audiobookshelf' / folder)
+        if jackett:
+            private_directory(state / 'jackett')
+            seed_jackett(state / 'jackett')
         if 'transmission' in downloads and not (state / 'transmission/settings.json').exists():
             # The image copies its own defaults only when this file is missing, so ours win on a new install.
             write_secret(state / 'transmission/settings.json', TRANSMISSION_SETTINGS.read_text(), trailing_newline=False)
@@ -1993,7 +2031,7 @@ def run_installation(plan, state, previous, mode='install'):
             environment['MARTINFLIX_DASHBOARD_BIND'] = arr_address
         # MartinFlix's own image is the one setup runs from, so it is already here.
         images = [*APPS, *(['gluetun'] if vpn else []), *downloads, *(AUDIOBOOK_APPS if audiobooks else ()),
-                  *(['plex'] if plan['plex'] else [])]
+                  *(['jackett'] if jackett else []), *(['plex'] if plan['plex'] else [])]
         print('2. Downloading the latest app images. The first download may take a few minutes…', flush=True)
         REPORT.step('Downloading the latest app images')
         if (details := pull_images(compose, environment, images)) is not None:
@@ -2086,6 +2124,9 @@ def run_installation(plan, state, previous, mode='install'):
                 compose_step('   Opening the protected Audiobookshelf and Listenarr logins on your LAN…',
                              ['up', '-d', '--wait', '--wait-timeout', '360', *AUDIOBOOK_APPS], watch=AUDIOBOOK_APPS)
                 listenarr = AppApi('Listenarr', ports['listenarr'], listenarr_key, version=1, address=str(bind))
+        if jackett:
+            started_step(f'{step}. Jackett…', ['up', '-d', '--wait', '--wait-timeout', '360', 'jackett'], ['jackett'])
+            step += 1
         print(f'{step}. Configuring library defaults and checking app connections…', flush=True)
         REPORT.step('Configuring the apps and checking their connections')
         if bazarr:
@@ -2135,6 +2176,13 @@ def run_installation(plan, state, previous, mode='install'):
             if seed_listenarr:
                 options['listenarr_defaults_applied'] = True
                 write_secret(state / 'install-options.json', json.dumps(options))
+            if jackett:
+                # Added once, so it stays gone if removed in Listenarr; its address and key are kept right after that.
+                configure_jackett_indexer(listenarr, wait_for_jackett_key(state / 'jackett'), indexer=JACKETT_INDEXER,
+                                          behind_vpn=download_network == 'vpn', add=not options.get('jackett_indexer_added'))
+                if not options.get('jackett_indexer_added'):
+                    options['jackett_indexer_added'] = True
+                    write_secret(state / 'install-options.json', json.dumps(options))
         if seed_prowlarr or enable_prowlarr_indexers or address_prowlarr_indexers:
             options.update(prowlarr_indexer_defaults_applied=True, prowlarr_indexers_enabled=True,
                            prowlarr_indexers_addressed=True)
@@ -2281,6 +2329,7 @@ def print_summary(mode, plan, password, password_set, apps_use_it, output=None, 
             ('bazarr', 'Bazarr'), ('flaresolverr', 'FlareSolverr')]
     names = [name for app, name in apps if app in ('sonarr', 'radarr') or app in plan['downloads']]
     names += ['Audiobookshelf', 'Listenarr'] if plan.get('audiobooks') else []
+    names += ['Jackett'] if plan.get('jackett') else []
     names += ['Plex'] if plan['plex'] else []
     names += ['Gluetun (VPN)'] if plan['vpn'] else []
     listed = ', '.join(names[:-1]) + ' and ' + names[-1]

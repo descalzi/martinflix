@@ -306,6 +306,8 @@ def container_status():
         probes['flaresolverr'] = (f'http://{"gluetun" if behind_vpn else "flaresolverr"}:8191/', 200)
     if 'bazarr' in downloads:
         probes['bazarr'] = (f'http://{"gluetun" if behind_vpn else "bazarr"}:6767/api/system/ping', 200)
+    if os.environ.get('MARTINFLIX_JACKETT') == '1':
+        probes['jackett'] = (f'http://{"gluetun" if behind_vpn else "jackett"}:9117/UI/Login', 200)
     if audiobooks_installed():
         probes['audiobookshelf'] = (AUDIOBOOK_ADDRESSES['audiobookshelf'] + '/healthcheck', 200)
         probes['listenarr'] = (AUDIOBOOK_ADDRESSES['listenarr'] + '/', 200)

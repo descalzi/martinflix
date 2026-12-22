@@ -990,3 +990,22 @@ def configure_listenarr(api, *, root, region, transmission_password=None, downlo
             # Prowlarr only passes on indexers that list an audiobook category.
             log('   Listenarr: none of Prowlarr’s indexers lists audiobooks. Add one that does in Prowlarr, then rerun setup.',
                 flush=True)
+
+
+def configure_jackett_indexer(api, key, *, indexer, behind_vpn, add, log=print):
+    """Listenarr's connection to Jackett's AudioBook Bay indexer: added when `add`, and kept on Jackett's current address
+    and key. It starts with manual searches only: the site stops answering an address that searches it a lot, and
+    Listenarr's automatic searches go through every wanted book."""
+    url = f'http://{"gluetun" if behind_vpn else "jackett"}:9117/api/v2.0/indexers/{indexer}/results/torznab/api'
+    existing = next((item for item in api.request('indexers') or []
+                     if f':9117/api/v2.0/indexers/{indexer}/' in (item.get('url') or '')), None)
+    if existing:
+        if (existing.get('url'), existing.get('apiKey')) != (url, key):
+            api.request(f'indexers/{existing["id"]}', {**existing, 'url': url, 'apiKey': key}, method='PUT')
+    elif add:
+        api.request('indexers', {
+            'name': 'AudioBook Bay (Jackett)', 'type': 'Torrent', 'implementation': 'Torznab', 'url': url, 'apiKey': key,
+            'categories': '3030', 'enableRss': False, 'enableAutomaticSearch': False, 'enableInteractiveSearch': True,
+            'enableAnimeStandardSearch': False, 'isEnabled': True, 'priority': 25, 'minimumAge': 0, 'retention': 0,
+            'maximumSize': 0})
+        log('   Listenarr: AudioBook Bay added through Jackett, for manual searches.', flush=True)
