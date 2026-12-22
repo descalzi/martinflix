@@ -56,8 +56,8 @@ services:
       retries: 20
       start_period: 5m
 
-  # Jackett searches AudioBook Bay for Listenarr. It has no login, so no port is published: only the stack's own
-  # network reaches it. Setup adds its network route, the same as the download apps'.
+  # Jackett searches AudioBook Bay for Listenarr. Setup adds its network route and port, as for the download apps, and
+  # gives it the shared password before it first starts.
   jackett:
     container_name: ${MARTINFLIX_NAMES:?}-jackett
     profiles: [jackett]

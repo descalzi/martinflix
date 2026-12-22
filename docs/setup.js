@@ -15,6 +15,7 @@ const portOptions = [
   ['bazarr', 'Bazarr', 6767],
   ['audiobookshelf', 'Audiobookshelf', 13378],
   ['listenarr', 'Listenarr', 4545],
+  ['jackett', 'Jackett', 9117],
 ];
 const STEPS = {
   new: ['task', 'access', 'media', 'vpn', 'downloads', 'options', 'review'],
@@ -53,7 +54,8 @@ function checkPath(value, label) {
 function enabledPorts(options) {
   return portOptions.filter(([name]) => name === 'prowlarr' ? options.prowlarr : name.startsWith('transmission')
     ? options.downloader : name === 'bazarr' ? options.bazarr
-      : name === 'audiobookshelf' || name === 'listenarr' ? options.audiobooks : true);
+      : name === 'audiobookshelf' || name === 'listenarr' ? options.audiobooks
+        : name === 'jackett' ? options.audiobooks && options.downloader : true);
 }
 
 function checkPorts(options) {
@@ -472,6 +474,7 @@ if (typeof document !== 'undefined') {
     byId('transmission-peer-port').parentElement.hidden = !options.downloader;
     byId('bazarr-port').parentElement.hidden = !options.bazarr;
     byId('audiobookshelf-port').parentElement.hidden = byId('listenarr-port').parentElement.hidden = !options.audiobooks;
+    byId('jackett-port').parentElement.hidden = !(options.audiobooks && options.downloader);
     byId('commands-lede').textContent = options.mode === 'update'
       ? 'Run these on the Linux host as the account that installed MartinFlix, not with sudo. To update MartinFlix itself, or change Discover, Plex, backups or the VPN, use Settings in the dashboard instead.'
       : 'Run these on the Linux host as your normal user, not with sudo. Docker is all it needs: it downloads MartinFlix by itself, with no copy of the code to keep.';

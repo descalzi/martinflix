@@ -307,7 +307,7 @@ def container_status():
     if 'bazarr' in downloads:
         probes['bazarr'] = (f'http://{"gluetun" if behind_vpn else "bazarr"}:6767/api/system/ping', 200)
     if os.environ.get('MARTINFLIX_JACKETT') == '1':
-        probes['jackett'] = (f'http://{"gluetun" if behind_vpn else "jackett"}:9117/health', 200)
+        probes['jackett'] = (jackett_address(behind_vpn) + '/health', 200)
     if audiobooks_installed():
         probes['audiobookshelf'] = (AUDIOBOOK_ADDRESSES['audiobookshelf'] + '/healthcheck', 200)
         probes['listenarr'] = (AUDIOBOOK_ADDRESSES['listenarr'] + '/', 200)
@@ -388,8 +388,42 @@ def synced_apps():
     if audiobooks_installed():
         apps += ['audiobookshelf', 'listenarr']
     if 'transmission' in downloads and os.environ.get('MARTINFLIX_TRANSMISSION_PASSWORD_FILE'):
+        # Before Transmission, whose password file still holds the old password Jackett is signed in to with.
+        if os.environ.get('MARTINFLIX_JACKETT') == '1':
+            apps.append('jackett')
         apps.append('transmission')
     return apps
+
+
+class SyncProblem(ValueError):
+    """A password sync that needs something done first, said in words for the person changing it."""
+
+
+def jackett_address(behind_vpn):
+    return f'http://{"gluetun" if behind_vpn else "jackett"}:9117'
+
+
+def jackett_post(address, path, body, headers):
+    """The status and headers of a POST to Jackett, whose sign-in answers with a redirect."""
+    request = urllib.request.Request(address + path, data=body, headers=headers, method='POST')
+    try:
+        with ARR_OPENER.open(request, timeout=10) as response:
+            return response.status, response.headers
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return exc.code, exc.headers
+
+
+def jackett_session(address, passwords):
+    """Sign in to Jackett with the first of these passwords it takes. Its API key can't change the password."""
+    for password in passwords:
+        _, headers = jackett_post(address, '/UI/Dashboard', urllib.parse.urlencode({'password': password}).encode(),
+                                  {'Content-Type': 'application/x-www-form-urlencoded'})
+        for cookie in headers.get_all('Set-Cookie') or []:
+            if cookie.startswith('Jackett='):
+                return cookie.split(';')[0]
+    raise SyncProblem('Jackett has a password of its own, so it can’t be given the new one. Update MartinFlix or run setup '
+                      'again, which gives Jackett the shared password back, then change the password here.')
 
 
 def sync_app_passwords(password):
@@ -401,7 +435,7 @@ def sync_app_passwords(password):
     apps = synced_apps()
     _, behind_vpn, _ = installer_downloads()
     hosts = []
-    for kind in (app for app in apps if app not in ('transmission', 'bazarr', *AUDIOBOOK_ADDRESSES)):
+    for kind in (app for app in apps if app not in ('transmission', 'bazarr', 'jackett', *AUDIOBOOK_ADDRESSES)):
         connection = arr_connection(kind, prowlarr_via_vpn=behind_vpn)
         if connection is None:
             raise ValueError('Missing application API key')
@@ -440,6 +474,11 @@ def sync_app_passwords(password):
             raise ValueError('Invalid Listenarr settings')
         settings.update(adminUsername=ADMIN_APP_USER, adminPassword=password)
         audiobook_writes.append(('listenarr', '/api/v1/configuration/settings', settings, 'POST'))
+    jackett = None
+    if 'jackett' in apps:
+        # The new password first, in case an earlier attempt got as far as Jackett.
+        current = Path(os.environ['MARTINFLIX_TRANSMISSION_PASSWORD_FILE']).read_text(encoding='utf-8').rstrip('\r\n')
+        jackett = jackett_session(jackett_address(behind_vpn), (password, current))
     clients = []
     if 'transmission' in apps:
         # Sonarr, Radarr and Prowlarr each keep the Transmission login, to send releases to it.
@@ -480,6 +519,11 @@ def sync_app_passwords(password):
     for kind, endpoint, payload, method in audiobook_writes:
         with audiobook_open(kind, endpoint, payload=payload, method=method):
             pass
+    if jackett:
+        status, _ = jackett_post(jackett_address(behind_vpn), '/api/v2.0/server/adminpassword', json.dumps(password).encode(),
+                                 {'Content-Type': 'application/json', 'Cookie': jackett})
+        if status != 204:
+            raise ValueError(f'Jackett answered HTTP {status}')
     if 'transmission' in apps:
         # Transmission reads this bind-mounted file when it starts, so it is rewritten in place to stay mounted.
         with open(os.environ['MARTINFLIX_TRANSMISSION_PASSWORD_FILE'], 'r+', encoding='utf-8') as secret:
@@ -2898,7 +2942,7 @@ class Handler(BaseHTTPRequestHandler):
                     except (OSError, ValueError) as exc:
                         if isinstance(exc, urllib.error.HTTPError):
                             exc.close()
-                        self.send_auth_page('setup-password.html',
+                        self.send_auth_page('setup-password.html', str(exc) if isinstance(exc, SyncProblem) else
                                             f'Could not finish updating {app_list()}. Check they are running and submit '
                                             'the same new password again. The dashboard still uses its current password.',
                                             502, changing=changing)

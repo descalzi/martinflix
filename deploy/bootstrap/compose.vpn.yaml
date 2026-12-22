@@ -16,7 +16,7 @@ services:
       SERVER_CITIES: "${MARTINFLIX_VPN_CITY}"
       SERVER_COUNTRIES: "${MARTINFLIX_VPN_COUNTRY}"
       FIREWALL: "on"
-      FIREWALL_INPUT_PORTS: "9091,9696,8191,6767,9999"
+      FIREWALL_INPUT_PORTS: "9091,9696,8191,6767,9117,9999"
       HEALTH_SERVER_ADDRESS: 0.0.0.0:9999
       # The server list built into an image ages; refresh it from the provider while running. Setup also
       # refreshes it before connecting, and both keep it in /gluetun so it survives restarts.

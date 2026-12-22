@@ -79,7 +79,10 @@ AUDIOBOOK_DOWNLOADS = 'downloads/complete/listenarr'
 # Transmission is there to download what it finds, and takes the download apps' network route.
 JACKETT_INDEXER = 'audiobookbay'
 JACKETT_SITE = 'https://audiobookbay.lu/'
-CONTAINER_PORTS = {'dashboard': 8765, 'sonarr': 8989, 'radarr': 7878, **DOWNLOAD_PORTS, **AUDIOBOOK_PORTS}
+JACKETT_PORT = 9117
+# The apps whose web pages open through Gluetun when the download apps use the VPN.
+ROUTED_PORTS = {**DOWNLOAD_PORTS, 'jackett': JACKETT_PORT}
+CONTAINER_PORTS = {'dashboard': 8765, 'sonarr': 8989, 'radarr': 7878, **ROUTED_PORTS, **AUDIOBOOK_PORTS}
 DEFAULT_PORTS = {**CONTAINER_PORTS, 'transmission_peer': 51155}
 TRANSMISSION_SETTINGS = Path(__file__).resolve().with_name('transmission-settings.json')
 
@@ -215,9 +218,40 @@ def wait_for_listenarr_key(state_dir):
     raise ValueError('Listenarr did not write its API key in time. Check its Compose logs and rerun.')
 
 
-def seed_jackett(state_dir):
-    """Give a new Jackett its AudioBook Bay indexer. Written before the first start, because adding it through Jackett
-    needs the site to answer at that moment, and it sometimes doesn't."""
+def jackett_password_hash(password, key):
+    """Jackett's own form: the SHA-512 of the password and its API key, as UTF-16."""
+    return hashlib.sha512((password + key).encode('utf-16-le')).hexdigest()
+
+
+def jackett_config(state_dir):
+    try:
+        config = json.loads((state_dir / 'Jackett/ServerConfig.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return config if isinstance(config, dict) else {}
+
+
+def jackett_needs_password(state_dir, password):
+    """Whether an existing Jackett signs in with anything but the shared password."""
+    config = jackett_config(state_dir)
+    return bool(config) and config.get('AdminPassword') != jackett_password_hash(password, config.get('APIKey') or '')
+
+
+def set_jackett_password(state_dir, password):
+    """Give Jackett the shared password in its settings file. Only while it is stopped: it keeps them in memory."""
+    config = jackett_config(state_dir)
+    config['APIKey'] = config.get('APIKey') or secrets.token_hex(16)
+    config['AdminPassword'] = jackett_password_hash(password, config['APIKey'])
+    path = state_dir / 'Jackett/ServerConfig.json'
+    if path.exists():
+        path.chmod(0o600)
+    write_secret(path, json.dumps(config, indent=2))
+
+
+def seed_jackett(state_dir, password):
+    """Give a new Jackett the shared password, so its page never opens without one, and its AudioBook Bay indexer.
+    Written before the first start, because adding the indexer through Jackett needs the site to answer at that moment,
+    and it sometimes doesn't."""
     folder = state_dir / 'Jackett'
     if (folder / 'ServerConfig.json').exists():
         return
@@ -226,14 +260,12 @@ def seed_jackett(state_dir):
     indexer = folder / 'Indexers' / f'{JACKETT_INDEXER}.json'
     if not indexer.exists():
         write_secret(indexer, json.dumps([{'id': 'sitelink', 'type': 'inputstring', 'name': 'Site Link', 'value': JACKETT_SITE}]))
+    set_jackett_password(state_dir, password)
 
 
 def wait_for_jackett_key(state_dir):
     for _ in range(60):
-        try:
-            key = json.loads((state_dir / 'Jackett/ServerConfig.json').read_text()).get('APIKey')
-        except (OSError, ValueError, AttributeError):
-            key = None
+        key = jackett_config(state_dir).get('APIKey')
         if isinstance(key, str) and key.strip():
             return key.strip()
         time.sleep(1)
@@ -1246,7 +1278,7 @@ def running_settings(published):
         if service == 'dashboard' and target == 8765:
             bind = address
         for name, container_port in CONTAINER_PORTS.items():
-            if target == container_port and (service == name or (service == 'gluetun' and name in DOWNLOAD_PORTS)):
+            if target == container_port and (service == name or (service == 'gluetun' and name in ROUTED_PORTS)):
                 ports[name] = port
     return bind, ports
 
@@ -1276,11 +1308,11 @@ def download_overlay(apps, ports, behind_vpn, jackett=False):
             # Lets other peers connect in. NordVPN forwards no ports, so behind the VPN this would do nothing.
             peer = ports['transmission_peer']
             configuration.setdefault('ports', []).extend([f'{peer}:{peer}/tcp', f'{peer}:{peer}/udp'])
-        if app in DOWNLOAD_PORTS:
+        if app in ROUTED_PORTS:
             services['dashboard']['environment'][f'MARTINFLIX_{app.upper()}_WEB_PORT'] = str(ports[app])
             owner = services.setdefault('gluetun', {}) if behind_vpn else configuration
             # Same address as Sonarr and Radarr; setup keeps it on loopback until Prowlarr has a login.
-            owner.setdefault('ports', []).append(f'${{MARTINFLIX_DOWNLOAD_BIND}}:{ports[app]}:{DOWNLOAD_PORTS[app]}')
+            owner.setdefault('ports', []).append(f'${{MARTINFLIX_DOWNLOAD_BIND}}:{ports[app]}:{ROUTED_PORTS[app]}')
     return {'services': services}
 
 
@@ -1429,7 +1461,8 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
     saved_ports = previous.get('ports') or {}
     ports = {}
     for name in ('dashboard', 'sonarr', 'radarr', *(app for app in downloads if app in DOWNLOAD_PORTS),
-                 *(['transmission_peer'] if 'transmission' in downloads else []), *(AUDIOBOOK_APPS if audiobooks else ())):
+                 *(['transmission_peer'] if 'transmission' in downloads else []), *(AUDIOBOOK_APPS if audiobooks else ()),
+                 *(['jackett'] if jackett else [])):
         requested = getattr(args, name + '_port')
         ports[name] = requested if requested is not None else saved_ports.get(name, DEFAULT_PORTS[name])
     if len(set(ports.values())) != len(ports) or any(not 1024 <= port <= 65535 for port in ports.values()):
@@ -1530,7 +1563,8 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
         raise ValueError('Setup needs Docker on this machine’s local socket. Start it with the docker run command in '
                          'the MartinFlix setup guide, which passes /var/run/docker.sock.')
     environment.update(MARTINFLIX_DOCKER_SOCKET=str(control_socket[0]), MARTINFLIX_DOCKER_GID=str(control_socket[1]))
-    app_dirs = (*APPS, *(app for app in downloads if app in DOWNLOAD_PORTS), *(AUDIOBOOK_APPS if audiobooks else ()))
+    app_dirs = (*APPS, *(app for app in downloads if app in DOWNLOAD_PORTS), *(AUDIOBOOK_APPS if audiobooks else ()),
+                *(['jackett'] if jackett else []))
 
     for name in ('dashboard-secrets', 'dashboard-auth', 'dashboard-data', *app_dirs):
         check_directory(state / name)
@@ -2016,8 +2050,12 @@ def run_installation(plan, state, previous, mode='install'):
             for folder in ('config', 'metadata'):
                 private_directory(state / 'audiobookshelf' / folder)
         if jackett:
-            private_directory(state / 'jackett')
-            seed_jackett(state / 'jackett')
+            seed_jackett(state / 'jackett', transmission_password)
+            if jackett_needs_password(state / 'jackett', transmission_password):
+                compose_step('   Giving Jackett the shared password…', ['stop', 'jackett'])
+                set_jackett_password(state / 'jackett', transmission_password)
+            if 'transmission' in new_logins:
+                new_logins.append('jackett')
         if 'transmission' in downloads and not (state / 'transmission/settings.json').exists():
             # The image copies its own defaults only when this file is missing, so ours win on a new install.
             write_secret(state / 'transmission/settings.json', TRANSMISSION_SETTINGS.read_text(), trailing_newline=False)
@@ -2291,7 +2329,7 @@ for app in ('sonarr', 'radarr'):
 
 # The file the dashboard reads to know which apps still have the temporary password.
 PASSWORD_PENDING = 'password-pending.json'
-LOGIN_LABELS = {'audiobookshelf': 'Audiobookshelf', 'listenarr': 'Listenarr', 'transmission': 'Transmission',
+LOGIN_LABELS = {'audiobookshelf': 'Audiobookshelf', 'listenarr': 'Listenarr', 'jackett': 'Jackett', 'transmission': 'Transmission',
                 'prowlarr': 'Prowlarr', 'bazarr': 'Bazarr', 'sonarr': 'Sonarr', 'radarr': 'Radarr'}
 
 
@@ -2443,6 +2481,7 @@ def build_parser():
                              'Requires --media-path; they use an Audiobooks folder in it.')
     parser.add_argument('--audiobookshelf-port', type=int)
     parser.add_argument('--listenarr-port', type=int)
+    parser.add_argument('--jackett-port', type=int)
     parser.add_argument('--prowlarr-port', type=int)
     parser.add_argument('--transmission-port', type=int)
     parser.add_argument('--transmission-peer-port', type=int,

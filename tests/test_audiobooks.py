@@ -1,5 +1,6 @@
 """Audiobooks: Audiobookshelf and Listenarr, installed together by setup."""
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -7,6 +8,7 @@ import sys
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import threading
 import unittest
 import zipfile
@@ -119,20 +121,39 @@ class JackettTests(unittest.TestCase):
             services = json.loads((self.root / 'downloads.json').read_text())['services']
             self.assertEqual(services['jackett'].get('network_mode'), mode)
             self.assertEqual(services['dashboard']['environment']['MARTINFLIX_JACKETT'], '1')
-            self.assertFalse(any('9117' in port for port in services.get('gluetun', {}).get('ports', [])), 'it has no login')
-            self.assertNotIn('jackett', plan['ports'])
+            owner = 'gluetun' if network == 'vpn' else 'jackett'
+            self.assertIn('${MARTINFLIX_DOWNLOAD_BIND}:9117:9117', services[owner]['ports'])
+            self.assertEqual(plan['ports']['jackett'], 9117)
+            self.assertIn('jackett', plan['app_dirs'])
 
     def test_a_new_jackett_starts_with_the_indexer_and_an_existing_one_is_left_alone(self):
         folder = self.root / 'jackett'
         folder.mkdir(mode=0o700)
-        install.seed_jackett(folder)
+        install.seed_jackett(folder, 'shared')
+        self.assertFalse(install.jackett_needs_password(folder, 'shared'), 'its page never opens without a password')
+        self.assertEqual(len(install.jackett_config(folder)['APIKey']), 32)
         indexer = folder / 'Jackett/Indexers/audiobookbay.json'
         self.assertEqual(json.loads(indexer.read_text())[0]['value'], 'https://audiobookbay.lu/')
         (folder / 'Jackett/ServerConfig.json').write_text(json.dumps({'APIKey': ' jkey '}))
         self.assertEqual(install.wait_for_jackett_key(folder), 'jkey')
         indexer.unlink()
-        install.seed_jackett(folder)
+        install.seed_jackett(folder, 'shared')
         self.assertFalse(indexer.exists(), 'removed in Jackett, so not added again')
+
+    def test_a_jackett_without_the_shared_password_gets_it_and_keeps_its_settings(self):
+        folder = self.root / 'jackett'
+        (folder / 'Jackett').mkdir(parents=True)
+        path = folder / 'Jackett/ServerConfig.json'
+        self.assertFalse(install.jackett_needs_password(folder, 'shared'), 'nothing to change before it first starts')
+        path.write_text(json.dumps({'APIKey': 'jkey', 'AdminPassword': None, 'Port': 9117}))
+        path.chmod(0o644)
+        self.assertTrue(install.jackett_needs_password(folder, 'shared'))
+        install.set_jackett_password(folder, 'shared')
+        self.assertFalse(install.jackett_needs_password(folder, 'shared'))
+        config = json.loads(path.read_text())
+        self.assertEqual((config['APIKey'], config['Port']), ('jkey', 9117))
+        self.assertEqual(config['AdminPassword'], hashlib.sha512('sharedjkey'.encode('utf-16-le')).hexdigest())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_listenarr_gets_it_once_for_manual_searches_and_follows_its_key_and_route(self):
         def configure_indexer(api, key='jkey', **options):
@@ -663,6 +684,63 @@ class LibraryAndAddTests(unittest.TestCase):
     def test_audible_covers_are_allowed_in_search_results(self):
         self.assertEqual(server.remote_poster('https://m.media-amazon.com/images/I/a.jpg'), 'https://m.media-amazon.com/images/I/a.jpg')
         self.assertIsNone(server.remote_poster('https://example.com/a.jpg'))
+
+
+class JackettPasswordTests(unittest.TestCase):
+    def setUp(self):
+        self.jackett = jackett = {'password': 'old', 'changes': 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+                if self.path == '/UI/Dashboard':
+                    # Jackett redirects either way; only the right password gets the cookie.
+                    self.send_response(302)
+                    self.send_header('Location', 'Dashboard')
+                    if urllib.parse.parse_qs(body)['password'] == [jackett['password']]:
+                        self.send_header('Set-Cookie', 'Jackett=session; path=/; httponly')
+                elif self.path == '/api/v2.0/server/adminpassword' and self.headers.get('Cookie') == 'Jackett=session':
+                    jackett.update(password=json.loads(body), changes=jackett['changes'] + 1)
+                    self.send_response(204)
+                else:
+                    self.send_response(401)
+                self.end_headers()
+
+        web = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = Path(folder.name) / 'transmission_password'
+        self.file.write_text('old')
+        environment = {'MARTINFLIX_JACKETT': '1', 'MARTINFLIX_TRANSMISSION_PASSWORD_FILE': str(self.file)}
+        for patcher in (patch.dict('os.environ', environment, clear=True),
+                        patch.object(server, 'jackett_address', return_value=f'http://127.0.0.1:{web.server_address[1]}'),
+                        patch.object(server, 'synced_apps', return_value=['jackett', 'transmission']),
+                        patch.object(server, 'arr_connection', return_value=('http://app', 'k')),
+                        patch.object(server, 'arr_open', side_effect=lambda *a, **k: MagicMock(
+                            __enter__=lambda self: io.BytesIO(b'[]'), __exit__=lambda *args: False))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_it_follows_the_dashboard_password_and_a_retry_finishes_the_job(self):
+        with patch.object(server, 'controller_request', side_effect=server.ControllerError(502, 'busy')):
+            with self.assertRaises(ValueError):
+                server.sync_app_passwords('pä ss"1')
+        self.assertEqual(self.jackett['password'], 'pä ss"1')
+        with patch.object(server, 'controller_request'):
+            server.sync_app_passwords('pä ss"1')
+        self.assertEqual((self.jackett['changes'], self.file.read_text()), (2, 'pä ss"1'))
+
+    def test_a_password_set_in_jackett_is_explained_before_anything_changes(self):
+        self.jackett['password'] = 'its own'
+        with self.assertRaisesRegex(server.SyncProblem, 'Jackett has a password of its own'):
+            server.sync_app_passwords('new')
+        self.assertEqual((self.jackett['password'], self.file.read_text()), ('its own', 'old'))
 
 
 class PasswordPendingTests(unittest.TestCase):
