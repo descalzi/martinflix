@@ -69,7 +69,7 @@ services:
     volumes:
       - "${MARTINFLIX_STATE_DIR}/jackett:/config"
     healthcheck:
-      test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:9117/UI/Login]
+      test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:9117/health]
       interval: 5s
       timeout: 4s
       retries: 20

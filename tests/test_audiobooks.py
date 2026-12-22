@@ -534,8 +534,10 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn('listenarr', groups['Library apps'])
         self.assertNotIn('jackett', groups['Library apps'])
         with patch.dict('os.environ', {**self.environment, 'MARTINFLIX_JACKETT': '1'}, clear=True), \
-                patch.object(server.ARR_OPENER, 'open', side_effect=fake_open):
+                patch.object(server.ARR_OPENER, 'open', side_effect=fake_open) as opened:
             self.assertIn('jackett', [service['name'] for group in server.container_status()['groups'] for service in group['services']])
+        # Its login page redirects, which the dashboard counts as down.
+        self.assertIn('http://jackett:9117/health', [call.args[0] for call in opened.call_args_list])
         for name in ('audiobookshelf', 'listenarr'):
             self.assertTrue((ROOT / 'web/assets' / f'{server.CATALOG["apps"][name]["icon"]}.webp').is_file())
 
