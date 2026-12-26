@@ -148,12 +148,30 @@ class JackettTests(unittest.TestCase):
         path.write_text(json.dumps({'APIKey': 'jkey', 'AdminPassword': None, 'Port': 9117}))
         path.chmod(0o644)
         self.assertTrue(install.jackett_needs_password(folder, 'shared'))
-        install.set_jackett_password(folder, 'shared')
+        self.assertTrue(install.jackett_needs_folder(folder))
+        install.set_jackett_settings(folder, 'shared')
+        self.assertFalse(install.jackett_needs_folder(folder))
         self.assertFalse(install.jackett_needs_password(folder, 'shared'))
         config = json.loads(path.read_text())
         self.assertEqual((config['APIKey'], config['Port']), ('jkey', 9117))
         self.assertEqual(config['AdminPassword'], hashlib.sha512('sharedjkey'.encode('utf-16-le')).hexdigest())
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_results_picked_on_its_page_go_to_the_folder_transmission_watches(self):
+        folder = self.root / 'jackett'
+        self.assertFalse(install.jackett_needs_folder(folder), 'nothing to change before it first starts')
+        folder.mkdir(mode=0o700)
+        install.seed_jackett(folder, 'shared')
+        saved = install.jackett_config(folder)['BlackholeDir']
+        self.assertEqual(saved, json.loads(install.TRANSMISSION_SETTINGS.read_text())['watch-dir'])
+        bootstrap = install.TRANSMISSION_SETTINGS.parent
+        for name in ('compose.audiobooks.yaml', 'compose.downloads.yaml'):
+            self.assertIn(f'"${{MARTINFLIX_STATE_DIR}}/watch:{saved}"', (bootstrap / name).read_text())
+        path = folder / 'Jackett/ServerConfig.json'
+        path.write_text(json.dumps({'APIKey': 'jkey', 'BlackholeDir': '/config/mine'}))
+        self.assertFalse(install.jackett_needs_folder(folder))
+        install.set_jackett_settings(folder, 'shared')
+        self.assertEqual(install.jackett_config(folder)['BlackholeDir'], '/config/mine')
 
     def test_listenarr_gets_it_once_for_manual_searches_and_follows_its_key_and_route(self):
         def configure_indexer(api, key='jkey', **options):

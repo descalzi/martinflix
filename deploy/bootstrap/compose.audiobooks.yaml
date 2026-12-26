@@ -68,6 +68,8 @@ services:
       PGID: "${MARTINFLIX_GID:?Run the bootstrap script}"
     volumes:
       - "${MARTINFLIX_STATE_DIR}/jackett:/config"
+      # The folder Transmission watches, so a result picked on Jackett's page can start downloading.
+      - "${MARTINFLIX_STATE_DIR}/watch:/watch"
     healthcheck:
       test: [CMD, curl, -fsS, -o, /dev/null, http://127.0.0.1:9117/health]
       interval: 5s

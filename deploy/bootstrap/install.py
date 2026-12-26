@@ -81,6 +81,8 @@ AUDIOBOOK_DOWNLOADS = 'downloads/complete/listenarr'
 JACKETT_INDEXER = 'audiobookbay'
 JACKETT_SITE = 'https://audiobookbay.lu/'
 JACKETT_PORT = 9117
+# The folder Transmission watches for torrent and magnet files, at this path in both containers.
+WATCH_FOLDER = '/watch'
 # Cleanuparr removes stuck and malicious downloads, so it comes with Transmission. It is reached directly, not through
 # Gluetun.
 CLEANUPARR_PORT = 11011
@@ -242,11 +244,19 @@ def jackett_needs_password(state_dir, password):
     return bool(config) and config.get('AdminPassword') != jackett_password_hash(password, config.get('APIKey') or '')
 
 
-def set_jackett_password(state_dir, password):
-    """Give Jackett the shared password in its settings file. Only while it is stopped: it keeps them in memory."""
+def jackett_needs_folder(state_dir):
+    """Whether an existing Jackett has nowhere to save the results picked on its page. A folder set there is kept."""
+    config = jackett_config(state_dir)
+    return bool(config) and not config.get('BlackholeDir')
+
+
+def set_jackett_settings(state_dir, password):
+    """Give Jackett the shared password, and Transmission's watch folder if it has none, in its settings file. Only while
+    it is stopped: it keeps them in memory."""
     config = jackett_config(state_dir)
     config['APIKey'] = config.get('APIKey') or secrets.token_hex(16)
     config['AdminPassword'] = jackett_password_hash(password, config['APIKey'])
+    config['BlackholeDir'] = config.get('BlackholeDir') or WATCH_FOLDER
     path = state_dir / 'Jackett/ServerConfig.json'
     if path.exists():
         path.chmod(0o600)
@@ -265,7 +275,7 @@ def seed_jackett(state_dir, password):
     indexer = folder / 'Indexers' / f'{JACKETT_INDEXER}.json'
     if not indexer.exists():
         write_secret(indexer, json.dumps([{'id': 'sitelink', 'type': 'inputstring', 'name': 'Site Link', 'value': JACKETT_SITE}]))
-    set_jackett_password(state_dir, password)
+    set_jackett_settings(state_dir, password)
 
 
 def wait_for_jackett_key(state_dir):
@@ -1412,7 +1422,7 @@ def reset_installation(state, project):
         archive = Path(tempfile.mkdtemp(prefix='reset-backup-', dir=state))
         managed = ('install-options.json', 'dashboard-auth', 'dashboard-data', 'dashboard-secrets', 'download-secrets',
                    'downloads-compose.json', 'sonarr', 'radarr', 'prowlarr', 'transmission', 'bazarr', 'gluetun',
-                   'controller', 'plex', 'plex-gpu-compose.json', *AUDIOBOOK_APPS, 'jackett', 'cleanuparr')
+                   'controller', 'plex', 'plex-gpu-compose.json', *AUDIOBOOK_APPS, 'jackett', 'cleanuparr', 'watch')
         moved = []
         try:
             for name in managed:
@@ -2075,14 +2085,18 @@ def run_installation(plan, state, previous, mode='install'):
         options.setdefault('radarr_indexer_defaults_pending', not (state / 'radarr/config.xml').exists())
         for app in app_dirs:
             private_directory(state / app)
+        if 'transmission' in downloads:
+            private_directory(state / 'watch')
         if audiobooks:
             for folder in ('config', 'metadata'):
                 private_directory(state / 'audiobookshelf' / folder)
         if jackett:
             seed_jackett(state / 'jackett', transmission_password)
-            if jackett_needs_password(state / 'jackett', transmission_password):
-                compose_step('   Giving Jackett the shared password…', ['stop', 'jackett'])
-                set_jackett_password(state / 'jackett', transmission_password)
+            needs_password = jackett_needs_password(state / 'jackett', transmission_password)
+            if needs_password or jackett_needs_folder(state / 'jackett'):
+                compose_step('   Giving Jackett the shared password…' if needs_password else
+                             '   Letting Jackett’s page send downloads to Transmission…', ['stop', 'jackett'])
+                set_jackett_settings(state / 'jackett', transmission_password)
             if 'transmission' in new_logins:
                 new_logins.append('jackett')
         if cleanuparr:

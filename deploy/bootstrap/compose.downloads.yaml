@@ -14,6 +14,8 @@ services:
     secrets: [transmission_password]
     volumes:
       - "${MARTINFLIX_STATE_DIR}/transmission:/config"
+      # Transmission starts whatever torrent or magnet file lands here. Jackett's page saves to it.
+      - "${MARTINFLIX_STATE_DIR}/watch:/watch"
       - type: bind
         source: ${MARTINFLIX_MEDIA_PATH}/downloads
         target: /downloads
