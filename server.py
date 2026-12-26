@@ -41,6 +41,8 @@ ARR_HEALTH_ENDPOINTS = {
 }
 # Audiobookshelf and Listenarr, when setup installed them, on the stack's network.
 AUDIOBOOK_ADDRESSES = {'audiobookshelf': 'http://audiobookshelf:13378', 'listenarr': 'http://listenarr:4545'}
+# Cleanuparr comes with Transmission, on the stack's network whichever route the downloads take.
+CLEANUPARR_ADDRESS = 'http://cleanuparr:11011'
 CATALOG = json.loads((WEB / 'catalog.json').read_text(encoding='utf-8'))
 STACKS = {group['name']: group['services'] for group in CATALOG['groups']}
 PAGES = ('overview', 'live', 'library', 'discover', 'add', 'services', 'backups', 'settings')
@@ -308,6 +310,8 @@ def container_status():
         probes['bazarr'] = (f'http://{"gluetun" if behind_vpn else "bazarr"}:6767/api/system/ping', 200)
     if os.environ.get('MARTINFLIX_JACKETT') == '1':
         probes['jackett'] = (jackett_address(behind_vpn) + '/health', 200)
+    if os.environ.get('MARTINFLIX_CLEANUPARR') == '1':
+        probes['cleanuparr'] = (CLEANUPARR_ADDRESS + '/health', 200)
     if audiobooks_installed():
         probes['audiobookshelf'] = (AUDIOBOOK_ADDRESSES['audiobookshelf'] + '/healthcheck', 200)
         probes['listenarr'] = (AUDIOBOOK_ADDRESSES['listenarr'] + '/', 200)
@@ -388,9 +392,11 @@ def synced_apps():
     if audiobooks_installed():
         apps += ['audiobookshelf', 'listenarr']
     if 'transmission' in downloads and os.environ.get('MARTINFLIX_TRANSMISSION_PASSWORD_FILE'):
-        # Before Transmission, whose password file still holds the old password Jackett is signed in to with.
+        # Before Transmission, whose password file still holds the old password that Jackett and Cleanuparr ask for.
         if os.environ.get('MARTINFLIX_JACKETT') == '1':
             apps.append('jackett')
+        if os.environ.get('MARTINFLIX_CLEANUPARR') == '1':
+            apps.append('cleanuparr')
         apps.append('transmission')
     return apps
 
@@ -426,6 +432,37 @@ def jackett_session(address, passwords):
                       'again, which gives Jackett the shared password back, then change the password here.')
 
 
+def cleanuparr_request(endpoint, payload=None, method=None):
+    key = read_secret('MARTINFLIX_CLEANUPARR_KEY')
+    if not key:
+        raise ValueError('Missing application API key')
+    with arr_open((CLEANUPARR_ADDRESS, key), '/api/' + endpoint, payload=payload, method=method, timeout=10) as response:
+        body = response.read()
+    return json.loads(body) if body else None
+
+
+def set_cleanuparr_password(current, password):
+    """Change Cleanuparr's password. False when `current` isn't its password. Unlike a sign-in, a wrong one here doesn't
+    lock the account for a while."""
+    try:
+        cleanuparr_request('account/password', {'currentPassword': current, 'newPassword': password}, 'PUT')
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code == 400:
+            return False
+        raise
+    return True
+
+
+def cleanuparr_password(passwords):
+    """Which of these passwords Cleanuparr has, found by setting each to itself."""
+    for password in passwords:
+        if set_cleanuparr_password(password, password):
+            return password
+    raise SyncProblem('Cleanuparr has a password of its own, so it can’t be given the new one. Update MartinFlix or run setup '
+                      'again, which gives Cleanuparr the shared password back, then change the password here.')
+
+
 def sync_app_passwords(password):
     """Give every installer-managed app the dashboard password.
 
@@ -435,7 +472,7 @@ def sync_app_passwords(password):
     apps = synced_apps()
     _, behind_vpn, _ = installer_downloads()
     hosts = []
-    for kind in (app for app in apps if app not in ('transmission', 'bazarr', 'jackett', *AUDIOBOOK_ADDRESSES)):
+    for kind in (app for app in apps if app not in ('transmission', 'bazarr', 'jackett', 'cleanuparr', *AUDIOBOOK_ADDRESSES)):
         connection = arr_connection(kind, prowlarr_via_vpn=behind_vpn)
         if connection is None:
             raise ValueError('Missing application API key')
@@ -479,7 +516,16 @@ def sync_app_passwords(password):
         # The new password first, in case an earlier attempt got as far as Jackett.
         current = Path(os.environ['MARTINFLIX_TRANSMISSION_PASSWORD_FILE']).read_text(encoding='utf-8').rstrip('\r\n')
         jackett = jackett_session(jackett_address(behind_vpn), (password, current))
+    cleanuparr = None
     clients = []
+    if 'cleanuparr' in apps:
+        current = Path(os.environ['MARTINFLIX_TRANSMISSION_PASSWORD_FILE']).read_text(encoding='utf-8').rstrip('\r\n')
+        cleanuparr = cleanuparr_password((password, current))
+        # It keeps the Transmission login too.
+        for entry in (cleanuparr_request('configuration/download_client') or {}).get('clients') or []:
+            if entry.get('name') == SHARED_TRANSMISSION_CLIENT:
+                clients.append(('cleanuparr', f'configuration/download_client/{entry["id"]}',
+                                {**entry, 'username': ADMIN_APP_USER, 'password': password}))
     if 'transmission' in apps:
         # Sonarr, Radarr and Prowlarr each keep the Transmission login, to send releases to it.
         for kind in (*ARR_COMPOSE_ADDRESSES, *(['prowlarr'] if 'prowlarr' in apps else [])):
@@ -524,6 +570,8 @@ def sync_app_passwords(password):
                                  {'Content-Type': 'application/json', 'Cookie': jackett})
         if status != 204:
             raise ValueError(f'Jackett answered HTTP {status}')
+    if cleanuparr is not None and not set_cleanuparr_password(cleanuparr, password):
+        raise ValueError('Cleanuparr refused the new password')
     if 'transmission' in apps:
         # Transmission reads this bind-mounted file when it starts, so it is rewritten in place to stay mounted.
         with open(os.environ['MARTINFLIX_TRANSMISSION_PASSWORD_FILE'], 'r+', encoding='utf-8') as secret:
@@ -535,6 +583,9 @@ def sync_app_passwords(password):
         except ControllerError as exc:
             raise ValueError(f'Transmission: {exc}') from None
     for connection, endpoint, payload in clients:
+        if connection == 'cleanuparr':
+            cleanuparr_request(endpoint, payload, 'PUT')
+            continue
         if connection == 'listenarr':
             with audiobook_open('listenarr', endpoint, payload=payload, method='POST'):
                 pass

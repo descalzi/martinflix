@@ -308,7 +308,7 @@ function renderOverview(docker, services, backups, probes) {
 }
 
 const BACKUP_APPS = {sonarr: 'Sonarr', radarr: 'Radarr', prowlarr: 'Prowlarr', bazarr: 'Bazarr', transmission: 'Transmission',
-  audiobookshelf: 'Audiobookshelf', listenarr: 'Listenarr',
+  audiobookshelf: 'Audiobookshelf', listenarr: 'Listenarr', jackett: 'Jackett', cleanuparr: 'Cleanuparr',
   plex: 'Plex', martinflix: 'MartinFlix'};
 
 function renderBackups(backups, schedule, problem) {

@@ -23,6 +23,7 @@
     "audiobookshelf": {"name": "Audiobookshelf", "role": "Audiobook player", "icon": "audiobookshelf", "web": {"port": 13378}, "installer": {"env": "AUDIOBOOKSHELF"}},
     "listenarr": {"name": "Listenarr", "role": "Audiobook library", "icon": "listenarr", "web": {"port": 4545}, "installer": {"env": "LISTENARR"}},
     "jackett": {"name": "Jackett", "role": "Audiobook search", "icon": "jackett", "web": {"port": 9117}, "installer": {"env": "JACKETT", "localOnly": true}},
+    "cleanuparr": {"name": "Cleanuparr", "role": "Download cleanup", "icon": "cleanuparr", "web": {"port": 11011}, "installer": {"env": "CLEANUPARR"}},
     "bookorbit-db": {"name": "PostgreSQL", "role": "BookOrbit database", "icon": "postgresql", "note": "No web page. BookOrbit stores its library here."},
     "bookorbit-app": {"name": "BookOrbit", "role": "Book library", "icon": "bookorbit", "web": {"port": 3001}},
     "homepage": {"name": "Homepage", "role": "App launcher", "icon": "homepage", "web": {"port": 3000}},
@@ -44,6 +45,7 @@
     "radarr": ["prowlarr", "transmission-daemon"],
     "prowlarr": ["flaresolverr"],
     "bazarr": ["sonarr", "radarr"],
+    "cleanuparr": ["sonarr", "radarr", "transmission-daemon"],
     "listenarr": ["prowlarr", "transmission-daemon"]
   },
   "groupRest": {

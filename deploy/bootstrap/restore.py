@@ -32,14 +32,19 @@ MARTINFLIX_ENTRIES = ('install-options.json', 'dashboard-auth', 'dashboard-data'
                       'controller/pin-hash')
 # Settings that describe this machine rather than the stack: where things are and how they're reached.
 MACHINE_OPTIONS = ('project', 'container_prefix', 'media_path', 'backup_dir', 'dashboard_bind', 'ports', 'channel')
-ORDER = ('martinflix', 'sonarr', 'radarr', 'prowlarr', 'bazarr', 'transmission', 'audiobookshelf', 'listenarr', 'jackett', 'plex')
+ORDER = ('martinflix', 'sonarr', 'radarr', 'prowlarr', 'bazarr', 'transmission', 'audiobookshelf', 'listenarr', 'jackett', 'cleanuparr',
+         'plex')
 LABELS = {'martinflix': 'MartinFlix', 'sonarr': 'Sonarr', 'radarr': 'Radarr', 'prowlarr': 'Prowlarr',
           'bazarr': 'Bazarr', 'transmission': 'Transmission', 'audiobookshelf': 'Audiobookshelf',
-          'listenarr': 'Listenarr', 'jackett': 'Jackett', 'plex': 'Plex'}
+          'listenarr': 'Listenarr', 'jackett': 'Jackett', 'cleanuparr': 'Cleanuparr', 'plex': 'Plex'}
 # Audiobookshelf's backup: its database, and each book's and author's details and covers by folder.
 AUDIOBOOKSHELF_FOLDERS = {'metadata-items/': 'metadata/items', 'metadata-authors/': 'metadata/authors'}
 LISTENARR_ENTRIES = ('config.json', 'database', 'dataprotection-keys', 'appsettings')
 JACKETT_ENTRIES = ('ServerConfig.json', 'Indexers', 'DataProtection')
+CLEANUPARR_DATABASES = ('cleanuparr.db', 'events.db', 'users.db')
+# Each database goes aside with its write-ahead files, which would otherwise be read into the restored one.
+CLEANUPARR_ENTRIES = (*(name + suffix for name in CLEANUPARR_DATABASES for suffix in ('', '-wal', '-shm')), 'jwt-key.bin',
+                      'DataProtection-Keys')
 
 
 class RestoreError(ValueError):
@@ -335,6 +340,17 @@ class Restorer:
             self.move_aside(folder / top)
         for name, source, _ in self.tar_entries(archive_path):
             if name.parts[0] in JACKETT_ENTRIES:
+                self.write(source, folder / name)
+
+    def cleanuparr(self, archive_path):
+        folder = self.state / 'cleanuparr'
+        entries = list(self.tar_entries(archive_path))
+        if not any(str(name) == 'cleanuparr.db' for name, _, _ in entries):
+            raise RestoreError('Cleanuparr’s archive has no database.')
+        for top in CLEANUPARR_ENTRIES:
+            self.move_aside(folder / top)
+        for name, source, _ in self.tar_entries(archive_path):
+            if name.parts[0] in CLEANUPARR_ENTRIES:
                 self.write(source, folder / name)
 
     def plex(self, archive_path):

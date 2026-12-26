@@ -1009,3 +1009,100 @@ def configure_jackett_indexer(api, key, *, indexer, behind_vpn, add, log=print):
             'enableAnimeStandardSearch': False, 'isEnabled': True, 'priority': 25, 'minimumAge': 0, 'retention': 0,
             'maximumSize': 0})
         log('   Listenarr: AudioBook Bay added through Jackett, for manual searches.', flush=True)
+
+
+# Cleanuparr: removes stuck and malicious downloads from Sonarr's and Radarr's queues.
+CLEANUPARR_USER = 'admin'
+CLEANUPARR_INSTANCES = {'sonarr': 4, 'radarr': 6}  # the API versions Cleanuparr offers for each
+# Executables, scripts, disc images and archives. The project's fuller list also drops the subtitles in a download.
+CLEANUPARR_BLOCKLIST = 'https://cleanuparr.pages.dev/static/blacklist_permissive'
+# The failed imports another release can fix. The rest stay for you to look at: a full disk, a file that is no upgrade, or
+# a match only a person can confirm would lose a good download.
+CLEANUPARR_IMPORT_PROBLEMS = ['title mismatch', 'not found in the grabbed release', 'unexpected considering',
+                              'No files found are eligible for import', 'Unable to parse']
+# Checked every five minutes, so a download is removed after an hour in a row without progress.
+CLEANUPARR_STRIKES = 12
+CLEANUPARR_STALL_RULE = 'MartinFlix: no progress for an hour'
+# While this doesn't answer, nothing is counted as stalled: behind the VPN, Gluetun's own health check, as every download
+# stops when the VPN drops.
+CLEANUPARR_ONLINE_CHECKS = {True: 'http://gluetun:9999/', False: CLEANUPARR_BLOCKLIST}
+
+
+class CleanuparrApi(AppApi):
+    def __init__(self, address, port, key):
+        super().__init__('Cleanuparr', port, key, address=address)
+        self.base = f'http://{address}:{port}/api/'
+
+
+def ensure_cleanuparr_account(api, password):
+    """Create Cleanuparr's one account if it has none. False when it has one with another password."""
+    if not api.request('auth/status').get('setupCompleted'):
+        try:
+            api.request('auth/setup/account', {'username': CLEANUPARR_USER, 'password': password})
+        except AppApiHttpError as exc:
+            if exc.status != 409:  # made by a run that stopped before the next request
+                raise
+        api.request('auth/setup/complete', {})
+    try:
+        api.request('auth/login', {'username': CLEANUPARR_USER, 'password': password})
+    except AppApiHttpError as exc:
+        if exc.status == 401:
+            return False
+        if exc.status != 429:  # locked for a while after wrong passwords, which says nothing about this one
+            raise
+    return True
+
+
+def configure_cleanuparr(api, arr_keys, transmission_password, *, behind_vpn, seed, log=print):
+    """Cleanuparr's connections, added when `seed` and kept on the current keys, route and password after that, and with
+    `seed` its rules. Its seeding, orphaned file and proactive search features stay off."""
+    for app, version in CLEANUPARR_INSTANCES.items():
+        url = f'http://{app}:{ARR_PORTS[app]}'
+        existing = next((item for item in api.request(f'configuration/{app}').get('instances') or []
+                         if (item.get('url') or '').rstrip('/') == url), None)
+        if existing:
+            api.request(f'configuration/{app}/instances/{existing["id"]}', {**existing, 'apiKey': arr_keys[app]}, method='PUT')
+        elif seed:
+            api.request(f'configuration/{app}/instances', {'enabled': True, 'name': ARR_NAMES[app], 'url': url,
+                                                           'apiKey': arr_keys[app], 'version': version})
+    hosts = [f'http://{host}:9091' for host in ROUTE_HOSTS['transmission']]
+    client = next((item for item in api.request('configuration/download_client').get('clients') or []
+                   if (item.get('host') or '').rstrip('/') in hosts), None)
+    # Without the path, Cleanuparr asks at /rpc, which Transmission redirects, and the login is lost on the way.
+    login = {'host': hosts[behind_vpn], 'urlBase': 'transmission', 'username': TRANSMISSION_USER,
+             'password': transmission_password}
+    if client:
+        api.request(f'configuration/download_client/{client["id"]}', {**client, **login}, method='PUT')
+    elif seed:
+        api.request('configuration/download_client', {'enabled': True, 'name': SHARED_TRANSMISSION, 'typeName': 'Transmission',
+                                                      **login})
+    general = api.request('configuration/general')
+    checks = general.get('connectivityCheckUrls') or []
+    online = CLEANUPARR_ONLINE_CHECKS[behind_vpn]
+    if seed:
+        # Listenarr isn't an app Cleanuparr knows, so its downloads are never touched, whatever is turned on later.
+        ignored = general.get('ignoredDownloads') or []
+        general.update(ignoredDownloads=list(dict.fromkeys([*ignored, LISTENARR_CATEGORY])), connectivityCheckEnabled=True,
+                       connectivityCheckUrls=checks or [online])
+        api.request('configuration/general', general, method='PUT')
+    elif CLEANUPARR_ONLINE_CHECKS[not behind_vpn] in checks:
+        general['connectivityCheckUrls'] = [online if url == CLEANUPARR_ONLINE_CHECKS[not behind_vpn] else url for url in checks]
+        api.request('configuration/general', general, method='PUT')
+    if not seed:
+        return
+    if not any(rule.get('name') == CLEANUPARR_STALL_RULE for rule in api.request('queue-rules/stall') or []):
+        api.request('queue-rules/stall', {
+            'name': CLEANUPARR_STALL_RULE, 'enabled': True, 'maxStrikes': CLEANUPARR_STRIKES, 'privacyType': 'Public',
+            'contentType': 'All', 'minCompletionPercentage': 0, 'maxCompletionPercentage': 100,
+            'resetStrikesOnProgress': True, 'deletePrivateTorrentsFromClient': False})
+    queue = api.request('configuration/queue_cleaner')
+    queue.update(enabled=True, cronExpression='0 0/5 * * * ?', failedImport={
+        **(queue.get('failedImport') or {}), 'maxStrikes': CLEANUPARR_STRIKES, 'ignorePrivate': True, 'deletePrivate': False,
+        'skipIfNotFoundInClient': True, 'patternMode': 'Include', 'patterns': CLEANUPARR_IMPORT_PROBLEMS})
+    api.request('configuration/queue_cleaner', queue, method='PUT')
+    malware = api.request('configuration/malware_blocker')
+    blocklist = {'enabled': True, 'blocklistType': 'Blacklist', 'blocklistPath': CLEANUPARR_BLOCKLIST}
+    malware.update(enabled=True, cronExpression='0 0/1 * * * ?', ignorePrivate=True, deletePrivate=False,
+                   **{app: blocklist for app in CLEANUPARR_INSTANCES})
+    api.request('configuration/malware_blocker', malware, method='PUT')
+    log('   Cleanuparr: removes malicious downloads, and those stalled or failing to import for an hour.', flush=True)

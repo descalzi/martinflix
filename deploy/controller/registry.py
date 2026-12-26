@@ -36,7 +36,7 @@ UPSTREAM = {
     'linuxserver/prowlarr': 'Prowlarr/Prowlarr', 'linuxserver/bazarr': 'morpheus65535/bazarr',
     'linuxserver/transmission': 'transmission/transmission', 'flaresolverr/flaresolverr': 'FlareSolverr/FlareSolverr',
     'advplyr/audiobookshelf': 'advplyr/audiobookshelf', 'listenarrs/listenarr': 'Listenarrs/Listenarr',
-    'linuxserver/jackett': 'Jackett/Jackett',
+    'linuxserver/jackett': 'Jackett/Jackett', 'cleanuparr/cleanuparr': 'Cleanuparr/Cleanuparr',
 }
 PLEX = frozenset({'linuxserver/plex', 'plexinc/pms-docker'})
 # Sonarr, Radarr and Prowlarr publish every build, nightlies included, with its changes on their own update service,

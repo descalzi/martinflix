@@ -92,7 +92,7 @@ Existing logins are preserved when you rerun the installer. Installations made b
 
 Transmission has no API for changing its own password, but it takes the shared password from its private file each time it starts. When you change your password, the dashboard asks the controller to restart Transmission as part of the change, so it takes the new password straight away; downloads pause briefly and resume on their own.
 
-The dashboard, Sonarr, Radarr, Prowlarr, Transmission, Bazarr, Audiobookshelf and Listenarr publish on loopback by default. Pass `--dashboard-bind` with the host’s LAN IPv4 address to open them all from another machine. Every app has the shared login, and setup keeps each app on loopback until its login is in place. Gluetun and FlareSolverr have no web page.
+The dashboard, Sonarr, Radarr, Prowlarr, Transmission, Cleanuparr, Bazarr, Audiobookshelf and Listenarr publish on loopback by default. Pass `--dashboard-bind` with the host’s LAN IPv4 address to open them all from another machine. Every app has the shared login, and setup keeps each app on loopback until its login is in place. Gluetun and FlareSolverr have no web page.
 
 ### Start from scratch
 
@@ -165,6 +165,18 @@ The VPN option requires `/dev/net/tun` and your NordVPN **service credentials**,
 - Sonarr and Radarr use separate `sonarr` and `radarr` Transmission categories and map Transmission’s `/downloads` path to the shared `/data/downloads` folder for imports.
 - Prowlarr is registered with both library apps using Full Sync, tagged as on the reference host: Sonarr gets the indexers tagged `movies` or `series`, Radarr those tagged `movies`. Prowlarr gives an app only the indexers that share one of its tags, so **tag any indexer you add yourself** `movies`, `series` or both, or it reaches neither app. When FlareSolverr is installed, setup adds it as Prowlarr's proxy with the same two tags, so it serves every tagged indexer and gets them past Cloudflare's browser check. With Transmission installed, Prowlarr also gets Transmission as its download client, with the `prowlarr` category, so a release found in Prowlarr's own search can be sent straight to it; its login follows dashboard password changes. Add your own indexers in Prowlarr.
 
+### Stuck and malicious downloads with Cleanuparr
+
+Cleanuparr comes with Transmission, on port 11011, and watches the downloads Sonarr and Radarr asked for. When it removes one, it deletes the download, has Sonarr or Radarr block that release, and searches for another. Setup connects it to all three, gives it the shared `admin` login (it stays on loopback until then, as whoever opens it first would create its account), and turns on:
+
+- **Malware:** every minute, files whose type is on Cleanuparr's community blocklist (programs, scripts, archives and disc images) are skipped, and a download with nothing else in it is removed. It uses the project's permissive list, as the full one also skips subtitles.
+- **Stalled downloads:** removed after an hour in a row without progress.
+- **Failed imports:** removed after an hour, only for the reasons another release can fix, such as a title that doesn't match or no video file. Anything else, such as a full disk or a file that is no upgrade, stays in the queue for you.
+
+While the VPN is down nothing counts as stalled or failed, because every download stops then. Private torrents are left alone, and so are Listenarr's audiobooks, which Cleanuparr doesn't support. Seeding limits, orphaned files and searches for missing titles are off. These choices are applied once, so change any of them in Cleanuparr. To see what a change would do first, turn on **Dry Run** in its general settings.
+
+Change its password in the dashboard, not in Cleanuparr: if it has another, the next setup run or update makes its account again with the shared one. Its settings are kept.
+
 ### Subtitles with Bazarr
 
 Add `--enable-bazarr` (with `--media-path`) to install Bazarr on port 6767. It uses the same network route as the download apps and sees the media directory at `/data`, the same as Sonarr and Radarr, so no path mappings are needed. Setup connects it to Sonarr and Radarr and gives it the shared `admin` login. On first install it applies the reference host's choices:
@@ -201,7 +213,7 @@ Listenarr only publishes test builds, so setup installs one version it has been 
 
 Added to an installation whose dashboard password you already chose, both start with the temporary password, because setup only knows that one. The same goes for any app setup adds later. Setup notes them, and the dashboard gives them your password the next time you sign in; until then a banner names them and asks for your password to do it straight away. Setup installs apps but never removes them: to stop using audiobooks, stop both on the Services page.
 
-Select individual apps with `--download-client transmission`, `--enable-prowlarr`, `--enable-flaresolverr`, and `--enable-bazarr`. Prowlarr can run on its own. FlareSolverr requires Prowlarr and follows its network route. Only Transmission requires a media path. The older `--enable-downloads` flag still selects Transmission, Prowlarr, and FlareSolverr.
+Select individual apps with `--download-client transmission`, `--enable-prowlarr`, `--enable-flaresolverr`, and `--enable-bazarr`. Prowlarr can run on its own. FlareSolverr requires Prowlarr and follows its network route. Only Transmission requires a media path. Cleanuparr comes with Transmission. The older `--enable-downloads` flag still selects Transmission, Prowlarr, and FlareSolverr.
 
 The first run with Prowlarr adds eight public indexers from the reference setup using Prowlarr’s built-in definitions. They’re saved enabled, without Prowlarr’s connection test, so an indexer that is down during setup still gets added; Prowlarr’s health checks then show any that keep failing, and you can disable those. Each gets a site address (its base URL): the reference host's (such as `https://1337x.to/`) where Prowlarr still offers it, otherwise the first Prowlarr lists, as its own Add dialog would. Each gets the reference host's tags too: `movies`, `series` or both, by what the site carries; TorrentDownloads carries only a books tag there, so here it has none and is left for searching in Prowlarr itself. Installs from earlier setups get the addresses, tags and FlareSolverr's tags once on their next update, and the `flaresolverr` tag those setups used goes. Setup reports any unavailable definitions. Installs whose indexers an earlier setup left disabled get them enabled once on the next update. Existing indexers are preserved, and later reruns respect indexers you remove.
 

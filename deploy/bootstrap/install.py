@@ -36,7 +36,8 @@ import registry  # noqa: E402
 import restore  # noqa: E402
 from configure import (AppApi, BazarrApi, TransmissionRpc, adopt_legacy, configure_apps, configure_webhooks, configure_bazarr, ensure_arr_login,
                        ensure_bazarr_login, seed_transmission_defaults, ensure_audiobookshelf, ensure_listenarr_login,
-                       configure_listenarr, audiobookshelf_signs_in, configure_jackett_indexer)
+                       configure_listenarr, audiobookshelf_signs_in, configure_jackett_indexer,
+                       CleanuparrApi, ensure_cleanuparr_account, configure_cleanuparr)
 
 COMPOSE_FILE = Path(__file__).resolve().with_name('compose.yaml')
 APP_DIR = COMPOSE_FILE.parents[2]
@@ -80,9 +81,13 @@ AUDIOBOOK_DOWNLOADS = 'downloads/complete/listenarr'
 JACKETT_INDEXER = 'audiobookbay'
 JACKETT_SITE = 'https://audiobookbay.lu/'
 JACKETT_PORT = 9117
+# Cleanuparr removes stuck and malicious downloads, so it comes with Transmission. It is reached directly, not through
+# Gluetun.
+CLEANUPARR_PORT = 11011
 # The apps whose web pages open through Gluetun when the download apps use the VPN.
 ROUTED_PORTS = {**DOWNLOAD_PORTS, 'jackett': JACKETT_PORT}
-CONTAINER_PORTS = {'dashboard': 8765, 'sonarr': 8989, 'radarr': 7878, **ROUTED_PORTS, **AUDIOBOOK_PORTS}
+CONTAINER_PORTS = {'dashboard': 8765, 'sonarr': 8989, 'radarr': 7878, **ROUTED_PORTS, **AUDIOBOOK_PORTS,
+                   'cleanuparr': CLEANUPARR_PORT}
 DEFAULT_PORTS = {**CONTAINER_PORTS, 'transmission_peer': 51155}
 TRANSMISSION_SETTINGS = Path(__file__).resolve().with_name('transmission-settings.json')
 
@@ -270,6 +275,17 @@ def wait_for_jackett_key(state_dir):
             return key.strip()
         time.sleep(1)
     raise ValueError('Jackett did not write its API key in time. Check its Compose logs and rerun.')
+
+
+def cleanuparr_needs_account(state, options):
+    """Cleanuparr lets whoever opens it first create its account, so it stays on loopback until setup has."""
+    return not options.get('cleanuparr_account') or not (state / 'cleanuparr/users.db').is_file()
+
+
+def remove_cleanuparr_account(state_dir):
+    """Forget Cleanuparr's account, so it can be made again. Only while it is stopped. Its settings are in another file."""
+    for suffix in ('', '-wal', '-shm'):
+        (state_dir / f'users.db{suffix}').unlink(missing_ok=True)
 
 
 def audiobooks_need_login(state, options):
@@ -1283,7 +1299,7 @@ def running_settings(published):
     return bind, ports
 
 
-def download_overlay(apps, ports, behind_vpn, jackett=False):
+def download_overlay(apps, ports, behind_vpn, jackett=False, cleanuparr=False):
     services = {'dashboard': {'environment': {
         'MARTINFLIX_DOWNLOAD_APPS': ','.join(apps),
         'MARTINFLIX_DOWNLOAD_GATEWAY': 'gluetun' if behind_vpn else '',
@@ -1298,6 +1314,11 @@ def download_overlay(apps, ports, behind_vpn, jackett=False):
         }]
     if jackett:
         services['dashboard']['environment']['MARTINFLIX_JACKETT'] = '1'
+    if cleanuparr:
+        services['dashboard']['environment'].update(
+            MARTINFLIX_CLEANUPARR='1', MARTINFLIX_CLEANUPARR_KEY_FILE='/run/dashboard-secrets/cleanuparr-key',
+            MARTINFLIX_CLEANUPARR_WEB_PORT=str(ports['cleanuparr']))
+        services['cleanuparr'] = {'ports': [f'${{MARTINFLIX_CLEANUPARR_BIND}}:{ports["cleanuparr"]}:{CLEANUPARR_PORT}']}
     for app in (*apps, *(['jackett'] if jackett else [])):
         configuration = services.setdefault(app, {})
         if behind_vpn:
@@ -1391,7 +1412,7 @@ def reset_installation(state, project):
         archive = Path(tempfile.mkdtemp(prefix='reset-backup-', dir=state))
         managed = ('install-options.json', 'dashboard-auth', 'dashboard-data', 'dashboard-secrets', 'download-secrets',
                    'downloads-compose.json', 'sonarr', 'radarr', 'prowlarr', 'transmission', 'bazarr', 'gluetun',
-                   'controller', 'plex', 'plex-gpu-compose.json', *AUDIOBOOK_APPS, 'jackett')
+                   'controller', 'plex', 'plex-gpu-compose.json', *AUDIOBOOK_APPS, 'jackett', 'cleanuparr')
         moved = []
         try:
             for name in managed:
@@ -1437,6 +1458,7 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
         raise ValueError('Audiobooks are kept in your media directory. Specify it with --media-path.')
     audiobooks_name = audiobooks_folder(media, previous) if audiobooks else previous.get('audiobooks_folder')
     jackett = audiobooks and 'transmission' in downloads
+    cleanuparr = 'transmission' in downloads
     plex = bool(args.enable_plex or previous.get('plex'))
     plex_name = (args.plex_name if args.plex_name is not None else previous.get('plex_name') or PLEX_DEFAULT_NAME).strip()
     if not re.fullmatch(r'[\w][\w .()\'-]{0,49}', plex_name):
@@ -1462,7 +1484,7 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
     ports = {}
     for name in ('dashboard', 'sonarr', 'radarr', *(app for app in downloads if app in DOWNLOAD_PORTS),
                  *(['transmission_peer'] if 'transmission' in downloads else []), *(AUDIOBOOK_APPS if audiobooks else ()),
-                 *(['jackett'] if jackett else [])):
+                 *(['jackett'] if jackett else []), *(['cleanuparr'] if cleanuparr else [])):
         requested = getattr(args, name + '_port')
         ports[name] = requested if requested is not None else saved_ports.get(name, DEFAULT_PORTS[name])
     if len(set(ports.values())) != len(ports) or any(not 1024 <= port <= 65535 for port in ports.values()):
@@ -1487,10 +1509,13 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
     if vpn:
         compose += ['-f', str(COMPOSE_FILE.with_name('compose.vpn.yaml'))]
     if downloads:
-        overlay_file.write_text(json.dumps(download_overlay(downloads, ports, download_network == 'vpn', jackett)))
+        overlay_file.write_text(json.dumps(download_overlay(downloads, ports, download_network == 'vpn', jackett,
+                                                           cleanuparr)))
         compose += ['-f', str(COMPOSE_FILE.with_name('compose.downloads.yaml')), '-f', str(overlay_file)]
         for app in downloads:
             compose += ['--profile', app]
+        if cleanuparr:
+            compose += ['--profile', 'cleanuparr']
     if audiobooks:
         compose += ['-f', str(COMPOSE_FILE.with_name('compose.audiobooks.yaml'))]
         if jackett:
@@ -1564,7 +1589,7 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
                          'the MartinFlix setup guide, which passes /var/run/docker.sock.')
     environment.update(MARTINFLIX_DOCKER_SOCKET=str(control_socket[0]), MARTINFLIX_DOCKER_GID=str(control_socket[1]))
     app_dirs = (*APPS, *(app for app in downloads if app in DOWNLOAD_PORTS), *(AUDIOBOOK_APPS if audiobooks else ()),
-                *(['jackett'] if jackett else []))
+                *(['jackett'] if jackett else []), *(['cleanuparr'] if cleanuparr else []))
 
     for name in ('dashboard-secrets', 'dashboard-auth', 'dashboard-data', *app_dirs):
         check_directory(state / name)
@@ -1576,7 +1601,8 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
     bootstrapping_prowlarr = (('prowlarr' in downloads and (fresh_arr or arr_needs_login(state / 'prowlarr/config.xml')))
                               or ('bazarr' in downloads and (fresh_arr or bazarr_needs_login(state / 'bazarr'))))
     bootstrapping_audiobooks = audiobooks and (fresh_arr or audiobooks_need_login(state, previous))
-    environment['MARTINFLIX_DOWNLOAD_BIND'] = str(bind)
+    bootstrapping_cleanuparr = cleanuparr and (fresh_arr or cleanuparr_needs_account(state, previous))
+    environment['MARTINFLIX_DOWNLOAD_BIND'] = environment['MARTINFLIX_CLEANUPARR_BIND'] = str(bind)
     bindings = [(service, str(bind), port) for service, port in ports.items() if service != 'transmission_peer']
     if 'transmission_peer' in ports and download_network != 'vpn':
         bindings.append(('transmission_peer', '0.0.0.0', ports['transmission_peer']))
@@ -1589,12 +1615,15 @@ def plan_installation(args, state, previous, project, overlay_file, fresh_arr=Fa
         bindings.extend((app, '127.0.0.1', ports[app]) for app in downloads if app in DOWNLOAD_PORTS)
     if bootstrapping_audiobooks and str(bind) != '127.0.0.1':
         bindings.extend((app, '127.0.0.1', ports[app]) for app in AUDIOBOOK_APPS)
+    if bootstrapping_cleanuparr and str(bind) != '127.0.0.1':
+        bindings.append(('cleanuparr', '127.0.0.1', ports['cleanuparr']))
     return {
         'media': media, 'enabled': enabled, 'downloads': downloads, 'download_network': download_network,
         'vpn': vpn, 'vpn_country': vpn_country, 'vpn_city': vpn_city, 'options': options, 'ports': ports,
         'bind': bind, 'compose': compose, 'environment': environment, 'app_dirs': app_dirs,
         'bootstrapping_arr': bootstrapping_arr, 'bootstrapping_prowlarr': bootstrapping_prowlarr, 'bindings': bindings,
         'audiobooks': audiobooks, 'jackett': jackett, 'bootstrapping_audiobooks': bootstrapping_audiobooks,
+        'cleanuparr': cleanuparr, 'bootstrapping_cleanuparr': bootstrapping_cleanuparr,
         'control': True, 'change_pin': bool(getattr(args, 'change_pin', False)),
         'set_tmdb_key': bool(getattr(args, 'set_tmdb_key', False)),
         'set_plex_token': bool(getattr(args, 'set_plex_token', False)),
@@ -1921,7 +1950,7 @@ def run_installation(plan, state, previous, mode='install'):
     app_dirs, bootstrapping_arr = plan['app_dirs'], plan['bootstrapping_arr']
     bootstrapping_prowlarr = plan['bootstrapping_prowlarr']
     audiobooks, bootstrapping_audiobooks = plan.get('audiobooks'), plan.get('bootstrapping_audiobooks')
-    jackett = plan.get('jackett')
+    jackett, cleanuparr = plan.get('jackett'), plan.get('cleanuparr')
     project = options['project']
     private_directory(state)
 
@@ -2056,6 +2085,11 @@ def run_installation(plan, state, previous, mode='install'):
                 set_jackett_password(state / 'jackett', transmission_password)
             if 'transmission' in new_logins:
                 new_logins.append('jackett')
+        if cleanuparr:
+            # Cleanuparr takes the API key setup gives it, which the dashboard uses too.
+            write_secret(secret_dir / 'cleanuparr-key', private_secret(secret_dir / 'cleanuparr-key') or secrets.token_hex(32))
+            if 'transmission' in new_logins:
+                new_logins.append('cleanuparr')
         if 'transmission' in downloads and not (state / 'transmission/settings.json').exists():
             # The image copies its own defaults only when this file is missing, so ours win on a new install.
             write_secret(state / 'transmission/settings.json', TRANSMISSION_SETTINGS.read_text(), trailing_newline=False)
@@ -2069,7 +2103,7 @@ def run_installation(plan, state, previous, mode='install'):
             environment['MARTINFLIX_DASHBOARD_BIND'] = arr_address
         # MartinFlix's own image is the one setup runs from, so it is already here.
         images = [*APPS, *(['gluetun'] if vpn else []), *downloads, *(AUDIOBOOK_APPS if audiobooks else ()),
-                  *(['jackett'] if jackett else []), *(['plex'] if plan['plex'] else [])]
+                  *(['jackett'] if jackett else []), *(['cleanuparr'] if cleanuparr else []), *(['plex'] if plan['plex'] else [])]
         print('2. Downloading the latest app images. The first download may take a few minutes…', flush=True)
         REPORT.step('Downloading the latest app images')
         if (details := pull_images(compose, environment, images)) is not None:
@@ -2165,6 +2199,35 @@ def run_installation(plan, state, previous, mode='install'):
         if jackett:
             started_step(f'{step}. Jackett…', ['up', '-d', '--wait', '--wait-timeout', '360', 'jackett'], ['jackett'])
             step += 1
+        cleanuparr_api = None
+        if cleanuparr:
+            start = ['up', '-d', '--wait', '--wait-timeout', '360', 'cleanuparr']
+
+            def reach_cleanuparr(address):
+                environment['MARTINFLIX_CLEANUPARR_BIND'] = address
+                return CleanuparrApi(address, ports['cleanuparr'], private_secret(secret_dir / 'cleanuparr-key'))
+
+            def note_cleanuparr_account(made):
+                options['cleanuparr_account'] = made
+                write_secret(state / 'install-options.json', json.dumps(options))
+
+            cleanuparr_api = reach_cleanuparr('127.0.0.1' if plan['bootstrapping_cleanuparr'] else str(bind))
+            started_step(f'{step}. Cleanuparr…', start, ['cleanuparr'])
+            step += 1
+            if not ensure_cleanuparr_account(cleanuparr_api, transmission_password):
+                # Its password can't be changed without the current one, but its account can be made again.
+                note_cleanuparr_account(False)
+                compose_step('   Giving Cleanuparr the shared password…', ['stop', 'cleanuparr'])
+                remove_cleanuparr_account(state / 'cleanuparr')
+                cleanuparr_api = reach_cleanuparr('127.0.0.1')
+                compose_step('   Starting Cleanuparr again…', start, watch=['cleanuparr'])
+                if not ensure_cleanuparr_account(cleanuparr_api, transmission_password):
+                    raise ValueError('Cleanuparr did not accept the shared password. Check its Compose logs and rerun.')
+            if not options.get('cleanuparr_account'):
+                note_cleanuparr_account(True)
+            if environment['MARTINFLIX_CLEANUPARR_BIND'] != str(bind):
+                cleanuparr_api = reach_cleanuparr(str(bind))
+                compose_step('   Opening the protected Cleanuparr login on your LAN…', start, watch=['cleanuparr'])
         print(f'{step}. Configuring library defaults and checking app connections…', flush=True)
         REPORT.step('Configuring the apps and checking their connections')
         if bazarr:
@@ -2221,6 +2284,13 @@ def run_installation(plan, state, previous, mode='install'):
                 if not options.get('jackett_indexer_added'):
                     options['jackett_indexer_added'] = True
                     write_secret(state / 'install-options.json', json.dumps(options))
+        if cleanuparr_api:
+            seed_cleanuparr = not options.get('cleanuparr_defaults_applied')
+            configure_cleanuparr(cleanuparr_api, arr_keys, transmission_password, behind_vpn=download_network == 'vpn',
+                                 seed=seed_cleanuparr)
+            if seed_cleanuparr:
+                options['cleanuparr_defaults_applied'] = True
+                write_secret(state / 'install-options.json', json.dumps(options))
         if seed_prowlarr or enable_prowlarr_indexers or address_prowlarr_indexers:
             options.update(prowlarr_indexer_defaults_applied=True, prowlarr_indexers_enabled=True,
                            prowlarr_indexers_addressed=True)
@@ -2329,7 +2399,7 @@ for app in ('sonarr', 'radarr'):
 
 # The file the dashboard reads to know which apps still have the temporary password.
 PASSWORD_PENDING = 'password-pending.json'
-LOGIN_LABELS = {'audiobookshelf': 'Audiobookshelf', 'listenarr': 'Listenarr', 'jackett': 'Jackett', 'transmission': 'Transmission',
+LOGIN_LABELS = {'audiobookshelf': 'Audiobookshelf', 'listenarr': 'Listenarr', 'jackett': 'Jackett', 'cleanuparr': 'Cleanuparr', 'transmission': 'Transmission',
                 'prowlarr': 'Prowlarr', 'bazarr': 'Bazarr', 'sonarr': 'Sonarr', 'radarr': 'Radarr'}
 
 
@@ -2368,6 +2438,7 @@ def print_summary(mode, plan, password, password_set, apps_use_it, output=None, 
     names = [name for app, name in apps if app in ('sonarr', 'radarr') or app in plan['downloads']]
     names += ['Audiobookshelf', 'Listenarr'] if plan.get('audiobooks') else []
     names += ['Jackett'] if plan.get('jackett') else []
+    names += ['Cleanuparr'] if plan.get('cleanuparr') else []
     names += ['Plex'] if plan['plex'] else []
     names += ['Gluetun (VPN)'] if plan['vpn'] else []
     listed = ', '.join(names[:-1]) + ' and ' + names[-1]
@@ -2482,6 +2553,7 @@ def build_parser():
     parser.add_argument('--audiobookshelf-port', type=int)
     parser.add_argument('--listenarr-port', type=int)
     parser.add_argument('--jackett-port', type=int)
+    parser.add_argument('--cleanuparr-port', type=int)
     parser.add_argument('--prowlarr-port', type=int)
     parser.add_argument('--transmission-port', type=int)
     parser.add_argument('--transmission-peer-port', type=int,

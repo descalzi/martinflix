@@ -86,6 +86,29 @@ services:
       # during this time counts at once; a failure only after it.
       start_period: 5m
 
+  # Cleanuparr clears stuck and malicious downloads out of Sonarr's, Radarr's and Transmission's queues. It carries no
+  # download traffic, so it stays off the VPN, and updates to it never interrupt a download. Setup adds its port.
+  cleanuparr:
+    container_name: ${MARTINFLIX_NAMES:?}-cleanuparr
+    profiles: [cleanuparr]
+    image: ghcr.io/cleanuparr/cleanuparr:latest
+    restart: unless-stopped
+    environment:
+      PUID: "${MARTINFLIX_UID}"
+      PGID: "${MARTINFLIX_GID}"
+      CLEANUPARR_API_KEY: /run/secrets/cleanuparr_key
+    secrets: [cleanuparr_key]
+    volumes:
+      - "${MARTINFLIX_STATE_DIR}/cleanuparr:/config"
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:11011/health]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 5m
+
 secrets:
+  cleanuparr_key:
+    file: "${MARTINFLIX_STATE_DIR}/dashboard-secrets/cleanuparr-key"
   transmission_password:
     file: "${MARTINFLIX_STATE_DIR}/download-secrets/transmission_password"

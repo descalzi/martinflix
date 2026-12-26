@@ -3,7 +3,7 @@
 Each backup is a folder named by its start time, holding one archive per app and a manifest with sizes and SHA-256
 checksums. Apps with their own backup feature (Sonarr, Radarr, Prowlarr, Bazarr, Audiobookshelf) are asked to make
 one, so their databases are copied consistently while they run. Plex's databases are copied with Plex's own SQLite.
-Listenarr has no backup feature, so it is paused for the moment its files are copied. Transmission's settings and
+Listenarr and Cleanuparr have no backup feature, so each is paused for the moment its files are copied. Transmission's settings and
 torrent list, Jackett's settings, and MartinFlix's options and secrets, are copied as files.
 
 The folder is written as a hidden ".partial" folder and renamed when complete, so a backup either exists whole or not
@@ -37,6 +37,10 @@ PLEX_SQLITE = '/usr/lib/plexmediaserver/Plex SQLite'
 LISTENARR_FILES = ('config.json', 'database', 'dataprotection-keys', 'appsettings')
 # Jackett's settings and indexers, and the keys their saved logins are encrypted with. Its logs are left out.
 JACKETT_FILES = ('ServerConfig.json', 'Indexers', 'DataProtection')
+# Cleanuparr's settings, history and account, with what each database hasn't merged in yet, and its sign-in keys. Its logs
+# are left out.
+CLEANUPARR_FILES = (*(name + suffix for name in ('cleanuparr.db', 'events.db', 'users.db') for suffix in ('', '-wal')),
+                    'jwt-key.bin', 'DataProtection-Keys')
 AUDIOBOOKSHELF_PORT = 13378
 # Setup's own files: options, the dashboard's password hash and keys, VPN credentials and the PIN hash.
 MARTINFLIX_FILES = ('install-options.json', 'dashboard-auth', 'dashboard-data', 'dashboard-secrets', 'download-secrets',
@@ -185,18 +189,24 @@ class Backups:
         return destination
 
     def capture_listenarr(self, state, target):
-        """Listenarr's files, copied while it is paused so its database is caught between writes."""
-        folder = self.config_dir(state, 'listenarr')
-        paused = self.stack.compose('pause', 'listenarr', timeout=60)
+        return self.capture_paused('listenarr', LISTENARR_FILES, state, target)
+
+    def capture_cleanuparr(self, state, target):
+        return self.capture_paused('cleanuparr', CLEANUPARR_FILES, state, target)
+
+    def capture_paused(self, app, files, state, target):
+        """An app's files, copied while it is paused so its database is caught between writes."""
+        folder = self.config_dir(state, app)
+        paused = self.stack.compose('pause', app, timeout=60)
         if paused.returncode:
             raise BackupError('it could not be paused to copy its database')
-        destination = target / 'listenarr.tar.gz'
+        destination = target / f'{app}.tar.gz'
         try:
             with tarfile.open(destination, 'w:gz') as archive:
-                for name in LISTENARR_FILES:
+                for name in files:
                     add_tree(archive, folder / name, name)
         finally:
-            self.stack.compose('unpause', 'listenarr', timeout=60)
+            self.stack.compose('unpause', app, timeout=60)
         return destination
 
     def capture_jackett(self, state, target):
@@ -259,6 +269,8 @@ class Backups:
             steps.append(('listenarr', lambda target: self.capture_listenarr(state, target)))
         if 'jackett' in services:
             steps.append(('jackett', lambda target: self.capture_jackett(state, target)))
+        if 'cleanuparr' in services:
+            steps.append(('cleanuparr', lambda target: self.capture_cleanuparr(state, target)))
         if 'plex' in services:
             steps.append(('plex', lambda target: self.capture_plex(state, target)))
         steps.append(('martinflix', lambda target: self.capture_martinflix(state, target)))
