@@ -173,6 +173,23 @@ class JackettTests(unittest.TestCase):
         install.set_jackett_settings(folder, 'shared')
         self.assertEqual(install.jackett_config(folder)['BlackholeDir'], '/config/mine')
 
+    def test_it_uses_the_flaresolverr_martinflix_runs_unless_it_has_another(self):
+        vpn, direct = configure.FLARESOLVERR_URLS[True], configure.FLARESOLVERR_URLS[False]
+        folder = self.root / 'jackett'
+        self.assertFalse(install.jackett_needs_flaresolverr(folder, vpn), 'nothing to change before it first starts')
+        folder.mkdir(mode=0o700)
+        install.seed_jackett(folder, 'shared', vpn)
+        self.assertEqual(install.jackett_config(folder)['FlareSolverrUrl'], vpn)
+        path = folder / 'Jackett/ServerConfig.json'
+        for before, offered, after in ((None, vpn, vpn), ('', vpn, vpn), (vpn, vpn, vpn), (vpn, direct, direct),
+                                       ('http://mine:8191/', vpn, 'http://mine:8191/'), (None, None, None), (vpn, None, vpn)):
+            with self.subTest(before=before, offered=offered):
+                path.write_text(json.dumps({'APIKey': 'jkey', 'FlareSolverrUrl': before, 'FlareSolverrMaxTimeout': 55000}))
+                self.assertEqual(install.jackett_needs_flaresolverr(folder, offered), before != after)
+                install.set_jackett_settings(folder, 'shared', offered)
+                config = install.jackett_config(folder)
+                self.assertEqual((config['FlareSolverrUrl'], config['FlareSolverrMaxTimeout']), (after, 55000))
+
     def test_listenarr_gets_it_once_for_manual_searches_and_follows_its_key_and_route(self):
         def configure_indexer(api, key='jkey', **options):
             configure.configure_jackett_indexer(api, key, indexer='audiobookbay', log=lambda *a, **k: None,

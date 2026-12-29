@@ -37,7 +37,7 @@ import restore  # noqa: E402
 from configure import (AppApi, BazarrApi, TransmissionRpc, adopt_legacy, configure_apps, configure_webhooks, configure_bazarr, ensure_arr_login,
                        ensure_bazarr_login, seed_transmission_defaults, ensure_audiobookshelf, ensure_listenarr_login,
                        configure_listenarr, audiobookshelf_signs_in, configure_jackett_indexer,
-                       CleanuparrApi, ensure_cleanuparr_account, configure_cleanuparr)
+                       CleanuparrApi, ensure_cleanuparr_account, configure_cleanuparr, FLARESOLVERR_URLS)
 
 COMPOSE_FILE = Path(__file__).resolve().with_name('compose.yaml')
 APP_DIR = COMPOSE_FILE.parents[2]
@@ -250,20 +250,30 @@ def jackett_needs_folder(state_dir):
     return bool(config) and not config.get('BlackholeDir')
 
 
-def set_jackett_settings(state_dir, password):
-    """Give Jackett the shared password, and Transmission's watch folder if it has none, in its settings file. Only while
-    it is stopped: it keeps them in memory."""
+def jackett_needs_flaresolverr(state_dir, url):
+    """Whether an existing Jackett has no FlareSolverr, or MartinFlix's at the address of the other network route. One
+    of your own set there is kept. No `url` means MartinFlix has none to offer."""
+    config = jackett_config(state_dir)
+    current = config.get('FlareSolverrUrl')
+    return bool(config and url) and current != url and (not current or current in FLARESOLVERR_URLS.values())
+
+
+def set_jackett_settings(state_dir, password, flaresolverr=None):
+    """Give Jackett the shared password, Transmission's watch folder if it has none, and MartinFlix's FlareSolverr unless
+    it has another, in its settings file. Only while it is stopped: it keeps them in memory."""
     config = jackett_config(state_dir)
     config['APIKey'] = config.get('APIKey') or secrets.token_hex(16)
     config['AdminPassword'] = jackett_password_hash(password, config['APIKey'])
     config['BlackholeDir'] = config.get('BlackholeDir') or WATCH_FOLDER
+    if flaresolverr and config.get('FlareSolverrUrl') in (None, '', *FLARESOLVERR_URLS.values()):
+        config['FlareSolverrUrl'] = flaresolverr
     path = state_dir / 'Jackett/ServerConfig.json'
     if path.exists():
         path.chmod(0o600)
     write_secret(path, json.dumps(config, indent=2))
 
 
-def seed_jackett(state_dir, password):
+def seed_jackett(state_dir, password, flaresolverr=None):
     """Give a new Jackett the shared password, so its page never opens without one, and its AudioBook Bay indexer.
     Written before the first start, because adding the indexer through Jackett needs the site to answer at that moment,
     and it sometimes doesn't."""
@@ -275,7 +285,7 @@ def seed_jackett(state_dir, password):
     indexer = folder / 'Indexers' / f'{JACKETT_INDEXER}.json'
     if not indexer.exists():
         write_secret(indexer, json.dumps([{'id': 'sitelink', 'type': 'inputstring', 'name': 'Site Link', 'value': JACKETT_SITE}]))
-    set_jackett_settings(state_dir, password)
+    set_jackett_settings(state_dir, password, flaresolverr)
 
 
 def wait_for_jackett_key(state_dir):
@@ -2091,12 +2101,15 @@ def run_installation(plan, state, previous, mode='install'):
             for folder in ('config', 'metadata'):
                 private_directory(state / 'audiobookshelf' / folder)
         if jackett:
-            seed_jackett(state / 'jackett', transmission_password)
+            flaresolverr = FLARESOLVERR_URLS[download_network == 'vpn'] if 'flaresolverr' in downloads else None
+            seed_jackett(state / 'jackett', transmission_password, flaresolverr)
             needs_password = jackett_needs_password(state / 'jackett', transmission_password)
-            if needs_password or jackett_needs_folder(state / 'jackett'):
+            needs_folder = jackett_needs_folder(state / 'jackett')
+            if needs_password or needs_folder or jackett_needs_flaresolverr(state / 'jackett', flaresolverr):
                 compose_step('   Giving Jackett the shared password…' if needs_password else
-                             '   Letting Jackett’s page send downloads to Transmission…', ['stop', 'jackett'])
-                set_jackett_settings(state / 'jackett', transmission_password)
+                             '   Letting Jackett’s page send downloads to Transmission…' if needs_folder else
+                             '   Connecting Jackett to FlareSolverr…', ['stop', 'jackett'])
+                set_jackett_settings(state / 'jackett', transmission_password, flaresolverr)
             if 'transmission' in new_logins:
                 new_logins.append('jackett')
         if cleanuparr:
