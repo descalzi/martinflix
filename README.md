@@ -96,6 +96,18 @@ Add `--state-dir` if you installed to a custom location. To start fresh with the
 
 The legacy Compose definitions and `deploy/stackctl` are migration references. Review the [cutover plan](docs/legacy-cutover.md) before using them against a running stack.
 
+### Upload files to Google Drive
+
+[`deploy/tools/todrive`](deploy/tools/todrive) sends files no app manages, such as eBooks, from the server to Google Drive. Run it by hand from a clone of this repository, linked into your path:
+
+```sh
+ln -s "$PWD/deploy/tools/todrive" ~/.local/bin/todrive
+todrive setup   # once, with your own Google client ID
+todrive         # pick from the finished downloads
+```
+
+It needs Python 3, Docker and `whiptail`, and looks in `/mnt/martinflix/downloads/complete` unless `TODRIVE_DOWNLOADS` names another folder. rclone explains [how to make a client ID](https://rclone.org/drive/#making-your-own-client-id). `todrive --help` lists the options.
+
 ## Verify locally
 
 ```sh

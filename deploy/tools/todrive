@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Upload files from this server to Google Drive.
+
+  todrive                 pick from the finished downloads, newest first
+  todrive FILE [FILE...]  upload these files or folders
+  todrive --from DIR      pick from another folder on this server
+  todrive --to FOLDER     upload to another Drive folder, such as Books/Spanish
+  todrive setup           connect to Google Drive (once)
+
+Without --to, uploads land in the "MartinFlix" folder on Drive. A new --to
+folder is created; one made outside todrive can't be seen, so using its name
+makes a second folder. Uploading a file again replaces the earlier copy. The
+originals stay where they are.
+
+rclone does the upload, in a throwaway Docker container. It can only see the
+files it uploaded itself, not the rest of the Drive. The sign-in is kept in
+~/.config/todrive, readable only by you.
+"""
+import argparse
+import configparser
+import getpass
+import http.client
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+IMAGE = "rclone/rclone:1.76.1"
+FOLDER = "MartinFlix"
+DOWNLOADS = Path(os.environ.get("TODRIVE_DOWNLOADS", "/mnt/martinflix/downloads/complete"))
+CONFIG = Path(os.environ.get("TODRIVE_CONFIG", Path.home() / ".config/todrive"))
+# Folders in DOWNLOADS that belong to an app: their files are imported already.
+MANAGED = {"sonarr", "radarr", "listenarr"}
+# Shown file by file instead of as one folder.
+OPENED = {"prowlarr"}
+
+
+def rclone(args, config=None, source=None, options=()):
+    """The docker command that runs rclone as this user."""
+    def mount(path, target, extra=""):
+        path = str(path).replace('"', '""')
+        return ["--mount", f'type=bind,"src={path}",dst={target}{extra}']
+
+    command = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+               *mount(config or CONFIG, "/config/rclone")]
+    if source:
+        command += mount(source, "/source", ",readonly")
+    return [*command, *options, IMAGE, *args]
+
+
+def size_of(path):
+    if path.is_file():
+        return path.stat().st_size
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def human(size):
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1000:
+            return f"{size:.0f} {unit}"
+        size /= 1000
+    return f"{size:.1f} TB"
+
+
+def choices(folder):
+    """What to offer from this folder, newest first."""
+    downloads = folder.resolve() == DOWNLOADS.resolve()
+    found = []
+    for entry in folder.iterdir():
+        if entry.name.startswith(".") or downloads and entry.name in MANAGED:
+            continue
+        if downloads and entry.name in OPENED and entry.is_dir():
+            found += [e for e in entry.iterdir() if not e.name.startswith(".")]
+        else:
+            found.append(entry)
+    return sorted(found, key=lambda e: e.stat().st_mtime, reverse=True)
+
+
+def pick(folder):
+    try:
+        entries = choices(folder)
+    except OSError as error:
+        sys.exit(f"Can't read that folder: {error}")
+    if not entries:
+        sys.exit(f"Nothing to upload in {folder}")
+    columns, lines = shutil.get_terminal_size()
+    width = min(columns - 2, 110)
+    rows = max(3, min(len(entries), lines - 10))
+    items = []
+    for number, entry in enumerate(entries, 1):
+        name = entry.name + ("/" if entry.is_dir() else "")
+        label = f"{human(size_of(entry)):>7}  {name}"
+        room = width - 18
+        items += [str(number), label if len(label) <= room else label[:room - 1] + "…", "OFF"]
+    result = subprocess.run(
+        ["whiptail", "--title", "Upload to Google Drive", "--separate-output", "--checklist",
+         "Space selects, Enter uploads, Esc cancels", str(rows + 8), str(width), str(rows), *items],
+        stderr=subprocess.PIPE, text=True)
+    if result.returncode not in (0, 1, 255):
+        sys.exit(result.stderr or "The file list could not be shown.")
+    if result.returncode:
+        sys.exit("Cancelled.")
+    return [entries[int(number) - 1] for number in result.stderr.split()]
+
+
+def upload(paths, target):
+    failed = False
+    for path in paths:
+        real = path.resolve()
+        name = path.name or real.name
+        print(f"Uploading {name} ({human(size_of(real))})", flush=True)
+        terminal = sys.stdout.isatty()
+        command = rclone(
+            ["copyto", f"/source/{real.name}", f"gdrive:{target}/{name}",
+             *(["--progress", "--stats-one-line"] if terminal else [])],
+            source=real.parent, options=["--tty"] if terminal else [])
+        if subprocess.run(command).returncode:
+            failed = True
+            print(f"Failed: {name}", file=sys.stderr)
+        else:
+            print(f"Done: {target}/{name}")
+    if failed:
+        sys.exit("Some uploads failed. If the error mentions a token or invalid_grant, run: todrive setup")
+
+
+def client_config(client_id, secret):
+    config = configparser.RawConfigParser()
+    config["gdrive"] = {"type": "drive", "client_id": client_id, "client_secret": secret,
+                        "scope": "drive.file"}
+    return config
+
+
+def local_get(path):
+    """Ask rclone's sign-in page, which listens only on this machine."""
+    connection = http.client.HTTPConnection("127.0.0.1", 53682, timeout=30)
+    connection.request("GET", path)
+    response = connection.getresponse()
+    response.read()
+    return response
+
+
+def sign_in(config):
+    process = subprocess.Popen(
+        rclone(["config", "reconnect", "gdrive:", "--auto-confirm"], config=config,
+               options=["--network", "host"]),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True)
+    output = []
+    try:
+        link = None
+        for line in process.stdout:
+            output.append(line)
+            if match := re.search(r"http://127\.0\.0\.1:53682(/auth\?state=\S+)", line):
+                link = match[1]
+            if "Waiting for code" in line:
+                break
+        google = link and local_get(link).getheader("Location")
+        if not google:
+            sys.exit("rclone could not start the sign-in:\n" + "".join(output))
+        print("\n1. Open this link on any device and allow access:\n\n" + google)
+        print("\n2. The browser then ends on a page that fails to load. That is expected."
+              "\n   Copy the whole address of that page, starting with http://127.0.0.1:53682/\n")
+        while True:
+            answer = parse_qs(urlsplit(input("Paste the address here: ").strip()).query)
+            if "error" in answer:
+                sys.exit(f"Google did not allow access: {answer['error'][0]}")
+            if "code" in answer and "state" in answer:
+                break
+            print("That address has no sign-in code in it. Copy it from the address bar again.")
+        local_get("/?" + urlencode({"state": answer["state"][0], "code": answer["code"][0]}))
+        rest = process.stdout.read()
+        if process.wait(timeout=60):
+            sys.exit("The sign-in failed:\n" + rest)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+
+
+def check(config):
+    result = subprocess.run(rclone(["mkdir", f"gdrive:{FOLDER}", "--retries", "1"], config=config),
+                            capture_output=True, text=True)
+    if result.returncode:
+        sys.exit("Signed in, but Google Drive refused the test:\n" + result.stderr)
+
+
+def setup():
+    old = configparser.RawConfigParser()
+    old.read(CONFIG / "rclone.conf")
+    known = old["gdrive"] if old.has_section("gdrive") else {}
+    keep = " [Enter keeps the current one]" if known.get("client_id") else ""
+    client_id = input(f"Google client ID{keep}: ").strip() or known.get("client_id", "")
+    secret = getpass.getpass(f"Google client secret, hidden as you type{keep}: ").strip() \
+        or known.get("client_secret", "")
+    if not client_id.endswith(".apps.googleusercontent.com") or not secret:
+        sys.exit("Both are needed, and the ID ends in .apps.googleusercontent.com")
+    # Work on a copy, so a failed sign-in leaves a working one alone.
+    fresh = CONFIG / "new"
+    shutil.rmtree(fresh, ignore_errors=True)
+    CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fresh.mkdir(mode=0o700)
+    try:
+        with open(os.open(fresh / "rclone.conf", os.O_WRONLY | os.O_CREAT, 0o600), "w") as file:
+            client_config(client_id, secret).write(file)
+        sign_in(fresh)
+        check(fresh)
+        os.replace(fresh / "rclone.conf", CONFIG / "rclone.conf")
+    finally:
+        shutil.rmtree(fresh, ignore_errors=True)
+    print(f"\nConnected. Uploads go to the {FOLDER} folder on your Drive. Try: todrive")
+
+
+def main(args):
+    if args == ["setup"]:
+        return setup()
+    parser = argparse.ArgumentParser(prog="todrive", description=__doc__, usage=argparse.SUPPRESS,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("files", nargs="*", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--from", dest="source", type=Path, metavar="DIR", help=argparse.SUPPRESS)
+    parser.add_argument("--to", default=FOLDER, metavar="FOLDER", help=argparse.SUPPRESS)
+    options = parser.parse_args(args)
+    target = options.to.strip("/")
+    if not target:
+        parser.error("--to needs a folder name")
+    if options.files and options.source:
+        parser.error("name files or use --from, not both")
+    if not (CONFIG / "rclone.conf").exists():
+        sys.exit("Not connected to Google Drive yet. Run: todrive setup")
+    missing = [str(path) for path in options.files if not path.exists()]
+    if missing:
+        sys.exit("Not found: " + ", ".join(missing))
+    paths = options.files or pick(options.source or DOWNLOADS)
+    if not paths:
+        sys.exit("Nothing selected. Space selects a file, Enter uploads.")
+    upload(paths, target)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nCancelled.")
